@@ -1,6 +1,6 @@
 {
   "name": "gemini-web-bridge-mcp",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "description": "MCP server that drives the Gemini web app through a Chrome extension, using an existing Gemini Pro session without an API key.",
   "type": "module",
   "main": "server.js",
@@ -9,7 +9,11 @@
   },
   "scripts": {
     "start": "node server.js",
-    "export-cookies": "node scripts/export-cookies.mjs"
+    "test": "node tests/smoke.mjs",
+    "test:smoke": "node tests/smoke.mjs",
+    "test:e2e": "node tests/e2e.mjs",
+    "test:e2e:full": "node tests/e2e.mjs --full",
+    "test:seq": "node tests/seq.mjs"
   },
   "keywords": [
     "mcp",

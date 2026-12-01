@@ -28,8 +28,9 @@ function renderMode(status) {
     return;
   }
 
-  const thinkingLabel = mode.extendedThinking ? 'Extended' : 'Standard';
-  const thinkingClass = mode.extendedThinking ? 'extended' : 'off';
+  const level = mode.thinkingLevel || (mode.extendedThinking ? 'high' : 'standard');
+  const thinkingLabel = level.charAt(0).toUpperCase() + level.slice(1);
+  const thinkingClass = level === 'high' ? 'extended' : 'off';
 
   el.innerHTML = `
     <div class="mode-display">

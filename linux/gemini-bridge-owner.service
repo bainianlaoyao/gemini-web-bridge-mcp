@@ -1,0 +1,17 @@
+[Unit]
+Description=Gemini Web Bridge owner (loopback WebSocket on 8085)
+After=network-online.target gemini-browser.service
+Wants=network-online.target gemini-browser.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/gemini-web-bridge-mcp
+Environment=GEMINI_BRIDGE_DAEMON=1
+ExecStart=/usr/local/bin/node /opt/gemini-web-bridge-mcp/server.js
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

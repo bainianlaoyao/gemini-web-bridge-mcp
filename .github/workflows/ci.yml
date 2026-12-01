@@ -18,6 +18,9 @@ jobs:
       - run: node --check chrome-extension/background.js
       - run: node --check chrome-extension/content.js
       - run: node --check chrome-extension/popup.js
-      - run: node --check scripts/export-cookies.mjs
+      - run: node --check tests/e2e.mjs
+      - run: node --check tests/smoke.mjs
+      - run: node --check tests/seq.mjs
+      - run: node --check tests/one.mjs
       - run: |
           for f in linux/*.sh; do bash -n "$f"; done

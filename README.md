@@ -35,12 +35,13 @@ Based on [Walkoud/gemini-browser-mcp](https://github.com/Walkoud/gemini-browser-
 ## Features
 
 - **No Gemini API key** — uses the same web session you use manually.
-- **Gemini Pro / Flash / Thinking** — choose the model in the Gemini tab; the extension detects the active model and adjusts timeouts.
-- **File upload** — pass local file paths to the tool; text, code, PDF, images, documents, etc. are attached to the prompt.
+- **Per-session chats** — every MCP server process (one per agent session) gets its own Gemini tab and chat, so concurrent sessions never share a conversation. Messages to one tab are serialized, and the tab is activated while its prompt runs.
+- **High thinking by default** — prompts select High thinking unless you explicitly ask for another level. The extension verifies the selected model/thinking in Gemini's own selector.
+- **File upload** — pass local file paths to the tool; text, code, PDF, images, documents, etc. are attached and the bridge waits for Gemini's upload chip before sending.
 - **Download generated files** — images and downloadable links from Gemini's response are saved to a local directory and returned as file paths.
 - **Multi-workspace safe** — one bridge owns port `8085`; other OpenCode workspaces automatically become proxies instead of fighting for the port.
 - **Loopback-only by default** — the WebSocket bridge binds `127.0.0.1` and rejects non-loopback clients unless explicitly allowed.
-- **Self-healing content script** — if the Gemini tab was open before the extension was reloaded, the background worker injects the content script and retries.
+- **Automatic recovery** — a failed submission is retried once after a page reload; a timed-out prompt reloads the tab and restores High thinking. `refresh_gemini_chat` does the same on demand.
 - **Linux server support** — run Chrome under Xvfb, or keep Chrome on your laptop and tunnel port `8085` to the server.
 - **OpenCode, Claude Code, and any MCP client** — the server is a standard stdio MCP server.
 
@@ -70,7 +71,7 @@ Based on [Walkoud/gemini-browser-mcp](https://github.com/Walkoud/gemini-browser-
 2. `server.js` opens a WebSocket server on `127.0.0.1:8085`.
 3. The Chrome extension connects to that WebSocket and identifies itself.
 4. When the agent calls `ask_gemini_web`, the server sends the prompt (and optional file payloads) to the extension.
-5. The content script finds the Gemini composer, attaches files, types the prompt, clicks Send, and waits for the response to stabilize.
+5. The content script clears Gemini's Quill composer, attaches files, pastes the prompt through Quill's clipboard path, clicks the real Send host, and waits for the conversation turn that belongs to this prompt.
 6. The response text and any generated attachments are sent back over the WebSocket. The MCP server returns the text and writes attachments to disk.
 
 ### Multi-workspace proxy mode
@@ -79,11 +80,14 @@ OpenCode can load the same MCP server for several workspaces. Only one process c
 
 ### Response timing
 
-- Normal model: 5-minute cap, 10-second text-stability window.
-- Extended-thinking model: up to 15-minute cap.
-- Bridge-level request timeout: 10 minutes.
+- **High thinking (default):** up to 9 minutes for the answer; the first response turn must appear within 75 seconds.
+- **Other thinking levels:** up to 4.7 minutes for the answer.
+- The bridge waits for a 1.2-second stable answer, but only after it has seen this prompt's conversation turn generate or change from the previous answer. This prevents returning a stale answer from the previous turn.
+- A submission that is not accepted is retried once after a page reload. A prompt that hits the bridge timeout reloads the tab and restores High thinking.
+- Server-side request timeout: 12 minutes (content stops first at 9 minutes).
+- Generated attachments are fetched in parallel, and timing logs (`[Gemini Bridge] ... +Nms`) are written to the page console. Prompt and response text are not logged.
 
-Long answers can still be truncated if Gemini pauses for more than 10 seconds in the middle of a response. The stability window and timeouts are in `chrome-extension/content.js`.
+The stability window and timeouts are in `chrome-extension/content.js`.
 
 ---
 
@@ -118,7 +122,7 @@ npm install
 
 1. Open `https://gemini.google.com/app`
 2. Log in with the account that has Gemini Pro
-3. Switch the model selector to **Pro** (or Flash / Thinking, as you prefer)
+3. Set the model to **Hydrogen** (or Neon/Carbon if your account offers them) and thinking to **High**. The bridge defaults to High for prompts.
 4. Keep the tab open
 
 ### 4. Configure OpenCode
@@ -190,8 +194,12 @@ Environment variables:
 | Variable | Default | Description |
 |---|---|---|
 | `GEMINI_BRIDGE_HOST` | `127.0.0.1` | Bind address for the WebSocket bridge. Keep loopback unless you have a specific reason. |
-| `GEMINI_BRIDGE_PORT` | `8085` | Port. If changed, also change `BRIDGE_URL` in `chrome-extension/background.js`. |
+| `GEMINI_BRIDGE_PORT` | `8085` | Owner/proxy port. The extension's `BRIDGE_URL` must match the owner's port. A laptop proxy may use a different local port that an SSH tunnel forwards to the owner. |
 | `GEMINI_BRIDGE_ALLOW_REMOTE` | unset | Set to `1` to allow non-loopback WebSocket clients. Dangerous; prefer an SSH tunnel. |
+| `GEMINI_BRIDGE_DAEMON` | unset | Set to `1` to run only the WebSocket owner (no stdio MCP transport). Used by `gemini-bridge-owner.service`. |
+| `GEMINI_BRIDGE_PROXY_ONLY` | unset | Set to `1` to never bind a port; the process only retries an existing owner. Use this on a laptop that reaches the owner through an SSH tunnel. |
+| `GEMINI_BRIDGE_LOG` | `server.log` | Log file path. Each line includes the process PID. |
+| `GEMINI_AUTO_RECOVER` | unset | Set to `0` to disable automatic tab reload after a prompt times out. |
 
 Project-local config works the same way in any `opencode.json(c)` or `.opencode/opencode.json(c)` discovered by OpenCode.
 
@@ -362,9 +370,67 @@ Logs:
 journalctl --user -u gemini-browser.service -f
 ```
 
-The service runs Chrome under Xvfb. It does not start the MCP server; OpenCode starts that over stdio when needed.
+The service runs Chrome under Xvfb. The separate `gemini-bridge-owner.service` runs the persistent bridge owner; OpenCode MCP processes and laptop proxies connect to it.
 
-### Remote server with Chrome on a different machine
+### Laptop OpenCode with Chrome on a server (recommended)
+
+Use this when Chrome and the Gemini login run on a server, and OpenCode runs on your laptop. The bridge owner is a persistent systemd service on the server; the laptop reaches it through an SSH tunnel and runs in proxy-only mode.
+
+On the server:
+
+```bash
+sudo REPO_DIR=/opt/gemini-web-bridge-mcp ./linux/install-bridge-owner.sh
+# The unit uses /usr/local/bin/node. Adjust ExecStart if `command -v node` differs.
+systemctl is-active gemini-bridge-owner
+ss -ltnp | grep 8085          # must be 127.0.0.1:8085 only
+```
+
+Make sure Chrome and the extension are running and logged in. The owner survives OpenCode restarts; remote OpenCode MCP processes automatically become proxies to it.
+
+On the laptop (Windows):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-laptop-tunnel.ps1 -RemoteHost your-server -LocalPort 18085
+```
+
+This installs a Startup shortcut and starts:
+
+```text
+ssh -N -L 127.0.0.1:18085:127.0.0.1:8085 your-server
+```
+
+On Linux/macOS, add the equivalent SSH command to your startup. Then add the MCP server to OpenCode:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "gemini-web-bridge": {
+        "type": "local",
+        "command": ["node", "/absolute/path/to/gemini-web-bridge-mcp/server.js"],
+        "environment": {
+          "GEMINI_BRIDGE_PORT": "18085",
+          "GEMINI_BRIDGE_PROXY_ONLY": "1"
+        },
+        "protocol": "legacy"
+      }
+    }
+  }
+}
+```
+
+`GEMINI_BRIDGE_PROXY_ONLY=1` prevents the laptop process from binding a local port and becoming an owner when the tunnel is down; it returns a clear proxy error instead.
+
+Test the laptop path:
+
+```bash
+GEMINI_BRIDGE_PORT=18085 node tests/smoke.mjs
+# status should report bridgeMode: "proxy", extensionConnected: true
+```
+
+The request path is: laptop MCP proxy → SSH tunnel → server loopback owner → extension → Chrome. No inbound port is opened; both ends of the tunnel are loopback and SSH encrypts the traffic.
+
+### Chrome on a laptop with OpenCode on a server
 
 If you run Chrome on machine A and OpenCode on machine B, tunnel B's port to A:
 
@@ -380,19 +446,63 @@ Then the extension on machine A connects to `127.0.0.1:8085` and reaches the MCP
 
 ## Tool reference
 
+### `new_gemini_chat`
+
+```json
+{}
+```
+
+Starts a fresh Gemini chat for the calling session. The session keeps its own tab and chat; if the tab is in an older conversation it navigates/reloads to a blank `/app` composer. The tab is unmapped when the MCP client disconnects and is reused by a later session.
+
+### `get_bridge_status`
+
+```json
+{}
+```
+
+Reports extension connectivity and version, owner/proxy mode, this session id, its chat tab (and URL) once claimed, the number of open Gemini tabs, the active model/thinking level, and whether the tab is busy.
+
+### `refresh_gemini_chat`
+
+```json
+{ "model": "Hydrogen", "thinking_level": "high" }
+```
+
+Recovers a stuck or timed-out Gemini tab: cancels any in-flight prompt, reloads the page by default, starts a new chat, and restores High thinking. Set `reload_page: false` for a faster new-chat-only refresh. It returns only after recovery finishes. A prompt that hits the bridge timeout triggers the same recovery automatically; set `GEMINI_AUTO_RECOVER=0` to disable that.
+
+### `set_gemini_model`
+
+```json
+{
+  "model": "Hydrogen",
+  "thinking_level": "high"
+}
+```
+
+- `model` — optional. The label in Gemini's selector: `Hydrogen` / `Everyday help`, `Neon` / `Deeper analysis`, `Carbon` / `Code & complex work`, or `Auto`. A level suffix such as `Hydrogen High` is understood. Legacy `Pro` / `Flash` still map onto the current labels.
+- `thinking_level` — optional: `low`, `medium`, or `high`. **Defaults to `high`** when omitted. The bridge drives Gemini's own `Thinking level` submenu and verifies the result.
+- `thinking` — legacy boolean shorthand (`true` → high, `false` → low).
+
+Returns the model and thinking level Gemini reports after the change. Locked options (Neon, Carbon) are skipped.
+
 ### `ask_gemini_web`
 
 ```json
 {
   "prompt": "string",
   "files": ["/absolute/path/to/file1", "/absolute/path/to/file2"],
-  "download_dir": "/absolute/path/to/downloads"
+  "download_dir": "/absolute/path/to/downloads",
+  "model": "Hydrogen",
+  "thinking_level": "high"
 }
 ```
 
 - `prompt` — required. The text sent to Gemini.
 - `files` — optional. Local files to attach to the prompt.
 - `download_dir` — optional. Where returned attachments are saved. Defaults to the OS temp directory under `gemini-mcp-downloads`.
+- `model` / `thinking_level` — optional. Change the model/thinking mode before sending. **Thinking defaults to High** when omitted.
+- The prompt is sent in the session's tab; the tab is activated first because Gemini ignores Send in a background tab.
+- If the first submission is not accepted, the bridge reloads the tab once and retries the same prompt (including its files).
 
 Returns a text block. If Gemini returned attachments, the response includes a `[Saved attachments]` section with absolute local paths.
 
@@ -412,9 +522,14 @@ Use ask_gemini_web with files ["requirements.md", "schema.sql"] to create an imp
 
 ### Model selection
 
-The extension uses whichever model is selected in the Gemini web UI. To use Pro, select **Pro** in the Gemini tab. The extension reports the active model in its popup and adjusts its timeout for extended thinking.
+The Gemini web UI remains the source of truth, but the bridge can now drive its selector:
 
-There is no separate `select_model` tool, because Gemini's web UI model selector is the source of truth.
+- Call `set_gemini_model` to change the model and/or thinking level.
+- Or pass `model` / `thinking_level` to `ask_gemini_web` to switch before sending a prompt.
+- The extension also exposes a `setMode` runtime message, so a popup or automation script can do the same thing.
+- Thinking level is handled as a separate `Thinking level` submenu with `Low` / `Medium` / `High`. **High is always used unless you explicitly request another level.**
+
+If the requested label is not present in the selector, the call returns an error listing the options Gemini actually offers (DOM labels change over time). The extension reports the active model and thinking level in its popup and adjusts its timeout for high thinking.
 
 ### File transfer details
 
@@ -448,24 +563,33 @@ The background worker identifies itself as `role: extension`. MCP proxies identi
 
 `chrome-extension/content.js` is injected into `https://gemini.google.com/*`. It:
 
-- Finds the composer.
+- Finds the composer and reads Gemini's Quill instance (`rich-textarea.__quill`).
+- Clears the composer through Quill, so a restored draft cannot leave the DOM and Quill's model out of sync.
 - Clicks the attachment button if Gemini has not created the hidden file input yet.
-- Attaches files with a `DataTransfer`.
-- Waits for uploads to settle.
-- Types the prompt and clicks Send.
-- Counts `.response-container` elements before sending.
-- Waits for the new response's markdown text to stop changing for 10 seconds.
+- Attaches files with a `DataTransfer` and waits for both the upload spinner to stop and the file chip to appear.
+- Pastes the prompt as a `ClipboardEvent` through Quill, which updates the model Angular actually reads.
+- Clicks the `gem-icon-button.send-button` host (the inner `<button>` has no click handler) and verifies that a new user turn appeared.
+- Pairs the answer with the conversation container whose user query matches this prompt, then waits for a 1.2-second stable answer after seeing generation or a text change.
 - Extracts text, images, and downloadable links.
 - Sends the result back through the background worker.
 
-If the tab was open before the extension was reloaded, the background worker injects `content.js` with `chrome.scripting.executeScript` and retries once.
+If the tab was open before the extension was reloaded, the background worker injects `content.js` with `chrome.scripting.executeScript` and retries once. **After changing `content.js`, reload the extension in `chrome://extensions`**; simply reloading the Gemini tab can keep the cached old content script.
+
+### Tab and session behavior
+
+- Each MCP session is mapped to one Gemini tab and one chat.
+- The tab is activated while a prompt is sent. Gemini ignores Send in a hidden tab.
+- A submission that fails is retried once after a page reload.
+- `sessionEnd` unmaps the tab; the extension keeps a small warm pool (maximum three bridge-created tabs) and closes idle extras on its five-minute cleanup alarm.
+- `refresh_gemini_chat` aborts any in-flight prompt and reloads the page by default.
 
 ### Security defaults
 
 - The WebSocket server binds `127.0.0.1` by default.
 - Non-loopback clients are rejected unless `GEMINI_BRIDGE_ALLOW_REMOTE=1`.
 - The extension only requests host permissions for Gemini and Google content domains.
-- The bridge never logs cookie values or prompt contents to its log file.
+- The extension requests only `tabs`, `scripting`, `storage`, and `alarms`. It has no `cookies` or `debugger` permission.
+- The extension has no cookie access at all, so the bridge cannot export session credentials. The bridge never logs prompt contents to its log file.
 
 ---
 
@@ -476,24 +600,14 @@ This tool automates a logged-in browser session. That has real security implicat
 - **Your Gemini session is powerful.** Anyone who can connect to the bridge can send prompts as you. Keep the bridge on loopback and do not expose port `8085` to the internet.
 - **Do not run it on a shared server without isolation.** Use a dedicated Unix user, a dedicated Chrome profile, and OS-level access controls.
 - **Prompt and file contents pass through the Gemini web app.** Treat them as data sent to Google, exactly as if you typed them in the browser.
-- **The Chrome profile contains cookies.** On Linux it lives under `~/.local/share/gemini-web-bridge/chrome-profile`. Protect it like an SSH private key.
+- **Use a dedicated Chrome profile** for the Gemini account rather than your daily profile. Its login session is still sensitive; protect it like an SSH private key.
 - **Chrome sandbox.** The scripts add `--no-sandbox` only when running as root. Running Chrome as root is discouraged; use a normal user account.
 - **Terms of service.** Automating the Gemini web UI may conflict with Google's terms or usage policies. You are responsible for how you use it. This project is not affiliated with or endorsed by Google.
 - **No warranty.** DOM selectors and Google's UI change. Expect occasional breakage.
 
-### Optional: cookie export utility
+### Cookie handling
 
-`scripts/export-cookies.mjs` can ask the extension for the `__Secure-1PSID` / `__Secure-1PSIDTS` cookies and write them to a local file. It exists for experimental HTTP transports. It is **not required** for the browser bridge.
-
-Run it while Chrome and the extension are connected:
-
-```bash
-node scripts/export-cookies.mjs
-```
-
-It writes `~/.config/opencode/gemini-cookies.json` by default. Do not commit that file. `.gitignore` already excludes `gemini-cookies.json`.
-
-The unofficial HTTP route can trigger Google anti-bot blocks (`TemporarilyBlocked`). The browser path is the reliable one.
+This fork does **not** expose Google session cookies. The extension no longer requests the `cookies` permission, has no `getCookies` handler, and the bridge does not forward cookie requests. `scripts/export-cookies.mjs` has been removed. The only data that crosses the bridge is prompts, responses, and attached files.
 
 ---
 
@@ -501,11 +615,11 @@ The unofficial HTTP route can trigger Google anti-bot blocks (`TemporarilyBlocke
 
 - **Chrome must be running** somewhere and must have a Gemini tab open. The "no browser process at all" route is not reliable; Google blocks the unofficial HTTP API.
 - **The server needs access to Chrome.** Either Chrome runs on the server under Xvfb, or you tunnel `8085` from your laptop.
-- **The DOM can change.** Selectors for the composer, send button, upload input, and response container may need updates after Gemini UI changes.
-- **Long responses can truncate** if Gemini pauses for more than the 10-second stability window.
+- **The DOM can change.** Selectors for the composer, send host, upload input, and conversation containers may need updates after Gemini UI changes.
+- **The active tab is used for sending.** Gemini ignores Send in a hidden tab, so the bridge activates the session's tab. Concurrent prompts from several sessions briefly switch tabs; each session keeps its own chat.
 - **File upload is UI-level.** Very large files or unusual MIME types may be rejected by Gemini.
-- **Model choice is manual.** Select Pro/Flash/Thinking in the Gemini tab.
-- **One Gemini session at a time.** The extension uses the focused Gemini tab. Multiple accounts require switching the browser account.
+- **One Google account per browser profile.** Different accounts require a different Chrome profile and bridge instance.
+- **High thinking is slower.** Simple prompts may take 10–30 seconds because the bridge waits for a genuine generation/answer change rather than trusting stale text.
 
 ---
 
@@ -522,15 +636,30 @@ The unofficial HTTP route can trigger Google anti-bot blocks (`TemporarilyBlocke
 
 ### `Could not establish connection. Receiving end does not exist`
 
-The Gemini tab is older than the extension reload. Refresh the Gemini tab. The current background worker also tries to inject the content script automatically, but a manual refresh is the simplest fix.
+The Gemini tab is older than the extension reload. Refresh the Gemini tab. The background worker also injects the content script automatically. After changing `content.js`, reload the extension first, then refresh the tab; otherwise Chrome can keep serving the cached content script.
+
+### `Gemini UI only partially loaded` / model selector missing
+
+Gemini sometimes renders the composer without the model pill, history, or working Send button after a slow load. The bridge detects this before prompting and reloads the tab. If it persists, call `refresh_gemini_chat`; a full page reload is the default.
+
+### The answer is from the previous turn
+
+The bridge pairs the answer with the conversation container whose user query matches this prompt and waits for a generation signal or a text change. If this still happens, reload the extension and the Gemini tab so the latest content script is active. The timing logs (`prompt inserted`, `prompt submitted`, `response stable`) show whether the send actually happened.
+
+### File prompt is answered from chat context
+
+- Reload the extension after content changes; an old content script may send before the upload chip appears.
+- Keep the Gemini tab visible while a file prompt runs; the bridge activates it, but another window can steal focus.
+- Check the timing logs for `Attached 1 file(s)` and `Uploads look ready`. If the upload times out, call `refresh_gemini_chat` and retry.
+- The bridge now waits for both the upload spinner to stop and the file chip to appear before sending.
 
 ### `No Gemini tab open`
 
-Open `https://gemini.google.com/app` in the Chrome instance that has the extension.
+Open `https://gemini.google.com/app` in the Chrome instance that has the extension. In normal use the bridge creates its own tab if none exists.
 
 ### `Port 8085 busy` / multiple workspaces
 
-This is expected; the later MCP processes become proxies. If the owner died and nothing owns the port, restart the MCP server by reloading the OpenCode config or restarting the OpenCode service. Check `server.log` in the repository directory.
+This is expected; the later MCP processes become proxies. If the owner died and nothing owns the port, restart the MCP server by reloading the OpenCode config or restarting the OpenCode service. Check `server.log` in the repository directory; each process line includes its PID.
 
 ### `Gemini file input not found`
 
@@ -538,7 +667,7 @@ Gemini changed its upload UI. Update `findFileInput`, `uploadCandidates`, and `a
 
 ### Upload works but the answer is cut off
 
-Increase the `10000` ms stability timer in `chrome-extension/content.js` (and reload the extension). Very long code reviews may need 15–20 seconds.
+Increase the `1200` ms stable-answer timer in `waitForStableResponse` in `chrome-extension/content.js` (and reload the extension). Very long code reviews may need 2.5–3 seconds. Do not remove the generation/change proof; that is what prevents stale answers.
 
 ### Linux: Chrome exits immediately
 
@@ -581,12 +710,31 @@ Extension development:
 
 1. Edit files in `chrome-extension/`.
 2. Reload the extension at `chrome://extensions`.
-3. Refresh the Gemini tab.
-4. Check the service worker console for `[Bridge BG]` and `[Bridge]` messages.
+3. Refresh the Gemini tab **after** the extension reload. Content scripts are cached per extension load.
+4. Check the service worker console for `[Bridge BG]` and the Gemini page console for `[Gemini Bridge]` timing messages.
+
+### Tests
+
+The tests spawn their own MCP server over stdio and exercise the real browser bridge. Chrome must be running, the extension loaded, and a Gemini tab available. If another process owns the bridge port, the test server becomes a proxy, which also exercises proxy routing.
+
+```bash
+npm run test:smoke      # status, model, one prompt
+npm run test:seq        # text -> context -> file in one chat
+npm run test:e2e        # status, mode, text, context, file, refresh, new chat
+npm run test:e2e:full   # adds abort/recovery and two-session isolation
+```
+
+Use `GEMINI_BRIDGE_PORT` to point the tests at an isolated bridge port (for example `8086`). Do not expose that port.
+
+`tests/one.mjs` can run a single prompt with an optional file:
+
+```bash
+node tests/one.mjs --new-chat --file /tmp/report.txt --prompt "Summarize the attachment"
+```
 
 Logs:
 
-- MCP server log: `server.log` next to `server.js`.
+- MCP server log: `server.log` next to `server.js` (override with `GEMINI_BRIDGE_LOG`). Each line includes the process PID.
 - Browser launcher logs: `~/.local/state/gemini-web-bridge/`.
 
 To test the MCP handshake without OpenCode, send JSON-RPC lines to `node server.js`:
