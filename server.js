@@ -11,10 +11,12 @@ import os from "os";
 import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
+import { spawn } from "node:child_process";
 
 // ── Logging ────────────────────────────────────────────────────
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const extensionVersion = JSON.parse(fs.readFileSync(new URL('./chrome-extension/manifest.json', import.meta.url), 'utf8')).version;
 const logPath = path.join(__dirname, "server.log");
 const LOG_PATH = process.env.GEMINI_BRIDGE_LOG || logPath;
 const PROC_TAG = `pid${process.pid}`;
@@ -31,16 +33,28 @@ function logToFile(msg) {
   } catch {}
 }
 
+const useManagedDefault = process.platform === 'win32' && !process.env.GEMINI_BRIDGE_PORT &&
+  fs.existsSync(path.join(process.env.LOCALAPPDATA,'GeminiLocalMCP','agent','active'));
+const legacyEndpoint = useManagedDefault && process.env.GEMINI_BRIDGE_DAEMON === '1';
+if (useManagedDefault && !legacyEndpoint) {
+  const managed = await import('./windows-agent.mjs');
+  Object.assign(process.env,managed.env);
+  await managed.ensure();
+}
+
 // ── Config ─────────────────────────────────────────────────────
 
 const BRIDGE_PORT = Number.parseInt(process.env.GEMINI_BRIDGE_PORT || "8085", 10);
 const BRIDGE_HOST = process.env.GEMINI_BRIDGE_HOST || "127.0.0.1";
+const pair = process.env.GEMINI_AGENT_PAIR_FILE ? JSON.parse(fs.readFileSync(process.env.GEMINI_AGENT_PAIR_FILE, 'utf8')) : null;
+let handshakeIssue = null;
 const PROXY_URL = `ws://127.0.0.1:${BRIDGE_PORT}`;
 const ASK_TIMEOUT_MS = 720_000;
 const COMMAND_TIMEOUT_MS = 120_000;
 const REFRESH_TIMEOUT_MS = 180_000;
 const DAEMON = process.env.GEMINI_BRIDGE_DAEMON === "1";
 const PROXY_ONLY = process.env.GEMINI_BRIDGE_PROXY_ONLY === "1";
+const MANAGE_LOCAL_OWNER = process.platform === "win32" && !DAEMON && !PROXY_ONLY;
 
 const MIME_BY_EXT = {
   ".txt": "text/plain", ".md": "text/markdown", ".json": "application/json",
@@ -102,6 +116,7 @@ function saveAttachments(attachments, downloadDir) {
 }
 
 function formatResult(msg, downloadDir) {
+  if (msg.mode?.taskModeAtSubmit) logToFile("Verified Task mode at submission; response received");
   const body = typeof msg?.text === "string" ? msg.text : "";
   const saved = saveAttachments(msg?.attachments, downloadDir);
   const text = saved.length === 0
@@ -109,12 +124,12 @@ function formatResult(msg, downloadDir) {
     : `${body}\n\n[Saved attachments]\n${saved.map((p) => `- ${p}`).join("\n")}`;
   return {
     content: [{ type: "text", text }],
-    ...(msg?.ok === false ? { isError: true } : {}),
+    ...(msg?.ok === false ? { isError: true, _meta: {code: msg.code || 'transport_uncertain'} } : {}),
   };
 }
 
-function errorResult(text) {
-  return { content: [{ type: "text", text }], isError: true };
+function errorResult(text, code = 'transport_uncertain') {
+  return { content: [{ type: "text", text }], isError: true, _meta:{code} };
 }
 
 // ── Session and request ids ────────────────────────────────────
@@ -213,7 +228,7 @@ function connectToExistingBridge() {
     ws.on("open", () => {
       proxyFailures = 0;
       logToFile("Connected to existing bridge as MCP proxy");
-      ws.send(JSON.stringify({ action: "identify", role: "mcp", sessionId: SESSION_ID }));
+      ws.send(JSON.stringify({ action: "identify", role: "mcp", sessionId: SESSION_ID, ...(pair ? {key:pair.key} : {}) }));
     });
 
     ws.on("message", (data) => {
@@ -223,6 +238,11 @@ function connectToExistingBridge() {
         const entry = proxyPending.get(msg.requestId);
         if (!entry) {
           logToFile(`Proxy ignoring response for unknown request ${msg.requestId}`);
+          return;
+        }
+        if (msg.type === "progress") {
+          entry.timer.refresh();
+          entry.reportProgress?.(msg.phase,msg.tabId,msg.conversationUrl);
           return;
         }
         clearTimeout(entry.timer);
@@ -243,7 +263,7 @@ function connectToExistingBridge() {
       }
       if (proxyFailures >= 5) {
         proxyFailures = 0;
-        if (!PROXY_ONLY) {
+        if (!PROXY_ONLY && !MANAGE_LOCAL_OWNER) {
           proxyMode = false;
           logToFile("Proxy lost the owner bridge; attempting to become the owner");
           startWebSocketServer();
@@ -262,6 +282,15 @@ function connectToExistingBridge() {
 
     ws.on("error", (err) => {
       logToFile(`MCP proxy socket error: ${err?.message}`);
+      if (MANAGE_LOCAL_OWNER && err.code === "ECONNREFUSED" && proxyFailures === 0) {
+        // Agent sessions can end while another client is waiting for a browser reply.
+        const owner = spawn(process.execPath, [fileURLToPath(import.meta.url)], {
+          env: { ...process.env, GEMINI_BRIDGE_DAEMON: "1" },
+          detached: true, stdio: "ignore", windowsHide: true,
+        });
+        owner.on("error", error => logToFile(`Could not start local owner: ${error.message}`));
+        owner.unref();
+      }
     });
   } catch (e) {
     logToFile(`MCP proxy connect failed: ${e?.message}`);
@@ -334,9 +363,23 @@ function attachConnectionHandlers(ws) {
       return;
     }
 
+    if (pair && (msg.action === 'identify' ? msg.key !== pair.key : !role)) {
+      ws.close(1008,'unpaired client');
+      return;
+    }
     if (msg.action === "identify") {
       role = msg.role || "unknown";
       if (role === "extension") {
+        if (pair && (msg.instance !== pair.instance || msg.key !== pair.key || msg.protocol !== 1 || (chromeClient?.readyState === WebSocket.OPEN && chromeClient !== ws))) {
+          handshakeIssue = msg.protocol !== 1 ? 'protocol_incompatible' : 'instance_rejected';
+          ws.close(1008, handshakeIssue);
+          return;
+        }
+        if (!pair && msg.version !== extensionVersion) {
+          ws.close(1008, "Reload the account-checked Gemini Web Bridge extension");
+          return;
+        }
+        handshakeIssue = null;
         chromeClient = ws;
         logToFile(`Registered extension client (version ${msg.version || "unknown"})`);
         console.error("[Bridge] Extension connected");
@@ -348,7 +391,7 @@ function attachConnectionHandlers(ws) {
 
     if (msg.action === "ping") return;
 
-    const forwardable = ["ask", "setMode", "newChat", "refreshChat", "status", "abort", "sessionEnd"];
+    const forwardable = ["ask", "readTurn", "setMode", "newChat", "refreshChat", "status", "abort", "sessionEnd"];
     if (forwardable.includes(msg.action)) {
       if (!chromeClient || chromeClient.readyState !== WebSocket.OPEN) {
         logToFile(`Cannot forward ${msg.action}: extension not connected`);
@@ -357,7 +400,8 @@ function attachConnectionHandlers(ws) {
             type: "response",
             requestId: msg.requestId,
             ok: false,
-            text: "Error: Chrome extension not connected. Open a Gemini page with the extension loaded.",
+            code: handshakeIssue || 'extension_disconnected',
+            text: handshakeIssue || "Error: Chrome extension not connected. Open a Gemini page with the extension loaded.",
           }));
         }
         return;
@@ -375,7 +419,7 @@ function attachConnectionHandlers(ws) {
             text: "Error: request timed out while waiting for Gemini.",
           });
         }, ASK_TIMEOUT_MS);
-        pending.set(msg.requestId, { resolve: null, origin: ws, timer, downloadDir: null });
+        pending.set(msg.requestId, { resolve: null, origin: ws, timer, downloadDir: null, acceptsProgress: msg.acceptsProgress });
       }
 
       logToFile(`Forwarding ${msg.action} to extension (req: ${msg.requestId || "-"})`);
@@ -396,6 +440,14 @@ function attachConnectionHandlers(ws) {
     // Everything else with a requestId is a reply from the extension.
     const requestId = msg.requestId;
     const entry = requestId ? pending.get(requestId) : null;
+    if (msg.type === "progress") {
+      if (ws === chromeClient && entry) {
+        entry.timer.refresh();
+        if (entry.origin && entry.acceptsProgress) sendToOrigin(entry.origin, requestId, { type: "progress", phase: msg.phase, tabId:msg.tabId, conversationUrl:msg.conversationUrl });
+        else entry.reportProgress?.(msg.phase,msg.tabId,msg.conversationUrl);
+      }
+      return;
+    }
     if (!entry) {
       logToFile(`No matching pending request (reqId: ${requestId}, open=${pending.size}, ok=${msg.ok})`);
       return;
@@ -408,6 +460,7 @@ function attachConnectionHandlers(ws) {
     if (entry.origin) {
       sendToOrigin(entry.origin, requestId, {
         ok: msg.ok !== false,
+        code: msg.code,
         text: msg.text || "",
         attachments: msg.attachments || [],
         mode: msg.mode || null,
@@ -432,7 +485,7 @@ function attachConnectionHandlers(ws) {
 
   ws.on("error", (err) => {
     logToFile(`WebSocket error: ${err?.message}`);
-    if (chromeClient === ws) chromeClient = null;
+    // The close handler needs the socket identity to release blocked callers into recovery.
   });
 }
 
@@ -486,21 +539,6 @@ async function sendBridgeCommand(action, payload, timeoutMs = COMMAND_TIMEOUT_MS
   });
 }
 
-// ── Timeout recovery ───────────────────────────────────────────
-
-async function recoverAfterTimeout() {
-  if (process.env.GEMINI_AUTO_RECOVER === "0") return "Automatic recovery is disabled.";
-  logToFile("Prompt timed out — reloading the Gemini tab and restoring High thinking");
-  const result = await sendBridgeCommand("refreshChat", {
-    sessionId: SESSION_ID,
-    model: "",
-    thinking: "high",
-    reloadPage: true,
-  }, REFRESH_TIMEOUT_MS);
-  const text = result?.content?.[0]?.text || "";
-  return result?.isError ? `Automatic recovery failed: ${text}` : `Tab recovered: ${text}`;
-}
-
 // Keep connections alive.
 setInterval(() => {
   if (chromeClient && chromeClient.readyState === WebSocket.OPEN) chromeClient.ping();
@@ -517,16 +555,22 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   logToFile("ListToolsRequest called by MCP client");
   return {
     tools: [
+      { name:'cancel_project_observation', description:'Cancel this calling session after explicit user cancellation.', inputSchema:{type:'object',properties:{}} },
+      { name:'recover_project_turn', description:'Read a previously submitted dedicated project answer without resubmitting.', inputSchema:{type:'object',properties:{binding_id:{type:'string'}},required:['binding_id']} },
       {
         name: "ask_gemini_web",
         description:
-          "Send a prompt to Gemini in the logged-in browser session. Uses High thinking by default. Optionally upload local files and save files Gemini returns.",
+          "Send a prompt in verified Gemini Task mode in the logged-in browser session. Optionally upload local files and save files Gemini returns.",
         inputSchema: {
           type: "object",
           properties: {
             prompt: {
               type: "string",
               description: "The prompt to send to Gemini",
+            },
+            binding_id: {
+              type: "string",
+              description: "Unique project binding UUID included in the prompt. Enables read-only recovery after a bridge restart.",
             },
             files: {
               type: "array",
@@ -543,12 +587,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             thinking: {
               type: "boolean",
-              description: "Legacy shorthand: true means high, false means low. Omit to use high.",
+              description: "Legacy shorthand: true means high, false means low. Omit to keep the page setting.",
             },
             thinking_level: {
               type: "string",
               enum: ["low", "medium", "high"],
-              description: "Thinking level before the prompt. Defaults to high.",
+              description: "Optional thinking level before the prompt. Omit to keep the page setting.",
             },
           },
           required: ["prompt"],
@@ -618,9 +662,29 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   };
 });
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+function progressReporter(request, extra, requestId) {
+  const progressToken = request.params._meta?.progressToken;
+  let progress = 0;
+  return (phase,tabId,conversationUrl) => {
+    if (progressToken === undefined) return;
+    void extra.sendNotification({ method: "notifications/progress",
+      params: { progressToken, progress: ++progress, message: pair ? JSON.stringify({phase,tabId,conversationUrl}) : phase },
+    }).catch(err => logToFile(`Could not relay progress for ${requestId}: ${err.message}`));
+  };
+}
+
+server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   logToFile(`CallToolRequest: ${request.params.name}`);
 
+  if (request.params.name === "cancel_project_observation") {
+    return sendBridgeCommand("abort",{sessionId:SESSION_ID,reason:'Explicit user cancellation'},5000);
+  }
+  if (request.params.name === "recover_project_turn") {
+    const id = request.params.arguments?.binding_id;
+    if (!pair || typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return errorResult('Invalid dedicated binding');
+    const requestId = 'project_' + id;
+    return recoverSubmittedTurn(requestId, id, extra.signal, progressReporter(request, extra, requestId));
+  }
   if (request.params.name === "refresh_gemini_chat") {
     const model = typeof request.params.arguments?.model === "string"
       ? request.params.arguments.model.trim() : "";
@@ -653,7 +717,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             ...info,
           }, null, 2),
         }],
-        ...(result.isError ? { isError: true } : {}),
+        ...(result.isError ? { isError: true, _meta:result._meta } : {}),
       };
     } catch {
       return {
@@ -681,7 +745,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     throw new Error(`Unknown tool: ${request.params.name}`);
   }
 
+  if (pair && process.platform === 'win32') {
+    const {ensure} = await import('./windows-agent.mjs');
+    try { await ensure(); } catch (error) { return errorResult(error.message,error.code || 'before_submit'); }
+  }
   const prompt = String(request.params.arguments?.prompt ?? "");
+  const bindingId = request.params.arguments?.binding_id;
+  if (bindingId !== undefined && (typeof bindingId !== "string" ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(bindingId) || !prompt.includes('bindingId="' + bindingId + '"'))) {
+    return errorResult("Invalid project binding marker. Nothing sent.");
+  }
   const downloadDir = typeof request.params.arguments?.download_dir === "string"
     ? request.params.arguments.download_dir
     : undefined;
@@ -690,20 +763,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const explicitThinking = request.params.arguments?.thinking_level
     ?? (typeof request.params.arguments?.thinking === "boolean"
       ? request.params.arguments.thinking : undefined);
-  // The workspace default is High even when the caller says nothing.
-  const requestedThinking = explicitThinking === undefined ? "high" : explicitThinking;
   const explicitMode = !!requestedModel || explicitThinking !== undefined;
-
-  logToFile(`Setting mode before prompt: model=${requestedModel || "(unchanged)"} thinking=${requestedThinking}`);
-  const modeResult = await sendBridgeCommand("setMode", {
-    model: requestedModel, thinking: requestedThinking, sessionId: SESSION_ID,
-  }, COMMAND_TIMEOUT_MS);
-  const modeText = modeResult?.content?.[0]?.text || "";
-  if (modeResult?.isError) {
-    if (explicitMode) return modeResult;
-    logToFile(`Could not apply the default High thinking level: ${modeText}`);
-  } else {
-    logToFile(`Mode before prompt: ${modeText}`);
+  if (explicitMode) {
+    const modeResult = await sendBridgeCommand("setMode", {
+      model: requestedModel, thinking: explicitThinking, sessionId: SESSION_ID,
+    }, COMMAND_TIMEOUT_MS);
+    if (modeResult?.isError) return modeResult;
   }
 
   const requestedFiles = Array.isArray(request.params.arguments?.files)
@@ -742,24 +807,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     return errorResult(`Error reading files:\n${fileErrors.map((e) => `- ${e}`).join("\n")}`);
   }
 
-  const requestId = makeRequestId();
+  const requestId = bindingId && pair ? 'project_' + bindingId : makeRequestId();
+  const reportProgress = progressReporter(request, extra, requestId);
   const send = (socket) => new Promise((resolve) => {
-    const timer = setTimeout(async () => {
+    const timer = setTimeout(() => {
       pending.delete(requestId);
       proxyPending.delete(requestId);
       logToFile(`Error: ask ${requestId} timed out after ${ASK_TIMEOUT_MS / 1000}s`);
-      const recovery = await recoverAfterTimeout();
       resolve(errorResult(
-        `Error: Gemini did not answer within ${ASK_TIMEOUT_MS / 1000}s. ${recovery}`
+        `Error: No bridge heartbeat for ${ASK_TIMEOUT_MS / 1000}s. The web task may still be running; check it before resubmitting.`
       ));
     }, ASK_TIMEOUT_MS);
 
-    const entry = { resolve, timer, origin: null, downloadDir };
+    const entry = { resolve, timer, origin: null, downloadDir, reportProgress };
     if (proxyMode) proxyPending.set(requestId, entry);
     else pending.set(requestId, entry);
 
     socket.send(JSON.stringify({
-      action: "ask", prompt, requestId, files, sessionId: SESSION_ID,
+      action: "ask", prompt, bindingId, requestId, files, sessionId: SESSION_ID, acceptsProgress: true,
     }), (err) => {
       if (!err) return;
       clearTimeout(timer);
@@ -768,6 +833,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       resolve(errorResult(`Error sending to bridge: ${err.message}`));
     });
   });
+
+  async function askOnce(socket) {
+    const result = await send(socket);
+    if (!result.isError || !bindingId || !['transport_uncertain','submission_uncertain'].includes(result._meta?.code || 'transport_uncertain')) return result;
+    logToFile(`Recovering submitted turn for ${requestId} after connection loss`);
+    return await recoverSubmittedTurn(requestId, bindingId, extra.signal, reportProgress);
+  }
 
   if (proxyMode) {
     if (!proxySocket || proxySocket.readyState !== WebSocket.OPEN) {
@@ -778,7 +850,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return errorResult("Error: Gemini bridge proxy is not connected. Make sure the Chrome extension is loaded and a Gemini tab is open.");
     }
     logToFile(`Proxy sending prompt (${prompt.length} chars) req: ${requestId}`);
-    return await send(proxySocket);
+    return await askOnce(proxySocket);
   }
 
   if (!chromeClient) {
@@ -791,8 +863,47 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   logToFile(`Sending prompt (${prompt.length} chars) req: ${requestId}`);
   console.error(`[Bridge] Sending prompt (${prompt.length} chars, req: ${requestId})...`);
-  return await send(chromeClient);
+  return await askOnce(chromeClient);
 });
+
+async function recoverSubmittedTurn(originalRequestId, bindingId, signal, reportProgress) {
+  let lastVerified = Date.now();
+  let originalUrl;
+  let candidate;
+  do {
+    signal?.throwIfAborted();
+    if (pair && process.platform === 'win32') {
+      const {ensure} = await import('./windows-agent.mjs');
+      await ensure().catch(error => logToFile('Dedicated recovery: ' + error.message));
+    }
+    const result = await sendBridgeCommand("readTurn", { originalRequestId, bindingId, sessionId: SESSION_ID }, 10_000);
+    if (!result.isError) {
+      const turn = JSON.parse(result.content[0].text);
+      originalUrl = turn.url || originalUrl;
+      const phase = turn.state === "running" ? (turn.reason || "running") : turn.state;
+      reportProgress(phase, undefined, originalUrl);
+      if (turn.state === "action_approval_required" || turn.state === "tool_approval_required") {
+        const message = turn.state === "action_approval_required"
+          ? "Gemini 等待人工审核敏感操作，请打开原对话"
+          : "请在原 Gemini 对话确认 Local Projects 工具 " + turn.reason;
+        return errorResult(`${message}：${originalUrl}`, turn.state);
+      }
+      if (turn.state === "missing") return errorResult(`Result unconfirmed [${originalRequestId}]: no saved checkpoint for this submission. Check the original conversation before resubmitting.`);
+      if (turn.state === "ready" && turn.text && turn.text === candidate) {
+        logToFile(`Recovered original answer for ${originalRequestId} (${turn.text.length} chars)`);
+        return { content: [{ type: "text", text: turn.text }] };
+      }
+      candidate = turn.state === "ready" ? turn.text : undefined;
+      // A blank, idle response after reload is not evidence of ongoing generation.
+      if ((turn.state === "running" && turn.reason !== "no_answer") || candidate) lastVerified = Date.now();
+    } else {
+      reportProgress("reconnecting", undefined, originalUrl);
+      candidate = undefined;
+    }
+    await sleep(3000);
+  } while (Date.now() - lastVerified < 5 * 60_000);
+  return errorResult(`Result unconfirmed [${originalRequestId}]: could not verify the original answer for 5 minutes. Check ${originalUrl || "the original Gemini conversation"} before resubmitting.`);
+}
 
 // ── Shutdown ───────────────────────────────────────────────────
 
@@ -818,10 +929,12 @@ if (!DAEMON) {
   process.stdin.on("close", exitOnStdinClose);
 }
 
-if (DAEMON) {
+if (legacyEndpoint) {
+  (await import('./legacy-endpoint.mjs')).startLegacyEndpoint();
+} else if (DAEMON) {
   logToFile("Daemon mode: WebSocket owner only");
   startWebSocketServer();
-} else if (PROXY_ONLY) {
+} else if (PROXY_ONLY || MANAGE_LOCAL_OWNER) {
   logToFile(`Proxy-only mode: connecting to ${PROXY_URL}`);
   connectToExistingBridge();
 } else {

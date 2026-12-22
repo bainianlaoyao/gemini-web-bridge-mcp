@@ -4,7 +4,7 @@
 // setting innerText leaves Quill's internal model empty, so the Send button
 // appears enabled but does nothing. A synthetic paste event goes through
 // Quill's own clipboard pipeline and is therefore reliable.
-const GEMINI_BRIDGE_VERSION = '1.4.0';
+const GEMINI_BRIDGE_VERSION = chrome.runtime.getManifest().version;
 
 // Re-injection (extension reload, worker restart) must not stack listeners.
 // Each injection bumps a generation; older listeners become no-ops.
@@ -16,9 +16,7 @@ const GEMINI_BRIDGE_VERSION = '1.4.0';
     if (generation !== globalThis.__geminiBridgeGeneration) return;
 
     if (message.action === 'inject') {
-      // Long-running: the final answer is sent through chrome.runtime so the
-      // tab message channel is not held open for minutes.
-      executeGeminiPrompt(message.prompt, message.requestId, message.files || []);
+      sendResponse(startGeminiPrompt(message));
       return;
     }
 
@@ -30,15 +28,53 @@ const GEMINI_BRIDGE_VERSION = '1.4.0';
 })();
 
 let activeRequest = null;
+let lastRequest = null;
+const seenRequestIds = new Set();
 
-function replyToServer(payload) {
+const SUBMISSION_TIMEOUT_MS = 15_000;
+const PROJECT_SUBMISSION_TIMEOUT_MS = 90_000;
+const MISSING_TURN_TIMEOUT_MS = 45_000;
+const ATTACHMENT_TIMEOUT_MS = 15_000;
+const RESPONSE_SELECTOR = 'model-response, model-response-content, message-content, .response-container, [data-message-author-role="assistant"]';
+const THOUGHT_SELECTOR = 'thinking-overlay, model-thoughts, .thinking';
+
+function currentAccount(expected) {
+  const controls = document.querySelectorAll(
+    'a[aria-label],button[aria-label],[role="button"][aria-label],a.mavatar-footer-left[aria-labelledby]'
+  );
+  const emails = new Set();
+  for (const control of controls) {
+    if (!control.getClientRects().length) continue;
+    const references = control.matches('a.mavatar-footer-left') && control.getAttribute('aria-labelledby');
+    const label = references
+      ? references.trim().split(/\s+/).map(id => document.getElementById(id)?.textContent || '').join(' ')
+      : control.getAttribute('aria-label') || '';
+    if (!/^Google\s+(Account|帐号|账号|帐户|账户)\s*[:：]/i.test(label.trim())) continue;
+    for (const email of label.match(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+/gi) || []) {
+      emails.add(email.toLowerCase());
+    }
+  }
+  const reason = !emails.size ? 'account_missing' : emails.size > 1 ? 'account_ambiguous'
+    : emails.has(expected?.toLowerCase()) ? 'verified' : 'account_mismatch';
+  return { ok: reason === 'verified', reason, emails: [...emails], url: location.href.split(/[?#]/)[0] };
+}
+
+function matchesCurrentAccount(expected) {
+  return currentAccount(expected).ok;
+}
+
+async function replyToServer(payload) {
   try {
-    const p = chrome.runtime.sendMessage({ action: 'response', ...payload });
-    if (p && typeof p.catch === 'function') p.catch(() => {});
-  } catch {}
+    await chrome.runtime.sendMessage({ action: 'response', ...payload });
+  } catch (error) {
+    console.warn(`[Gemini Bridge] ${payload.requestId} response push failed; result is available by requestId`, error.message);
+  }
 }
 
 async function handleRequest(message) {
+  if (message.action === 'requestStatus') return promptStatus(message.requestId);
+  if (message.action === 'readSavedTurn') return readSavedTurn(message);
+  if (message.action === 'checkAccount') return currentAccount(message.expected);
   if (message.action === 'ping') {
     return { ok: true, version: GEMINI_BRIDGE_VERSION, busy: !!activeRequest };
   }
@@ -63,7 +99,9 @@ async function handleRequest(message) {
     return await setGeminiMode(message.model, message.thinking);
   }
   if (message.action === 'cancel') {
-    if (activeRequest) activeRequest.cancelled = true;
+    if (activeRequest && (!message.requestId || activeRequest.requestId === message.requestId)) {
+      activeRequest.cancelled = true;
+    }
     return { ok: true, text: 'Cancellation requested.' };
   }
   return { ok: false, text: `Unknown action: ${message.action}` };
@@ -83,7 +121,7 @@ function detectThinkingLevel(text) {
 
 function detectGeminiMode() {
   try {
-    const pill = document.querySelector('[data-test-id="logo-pill-label-container"]');
+    const pill = getModelButton();
     if (!pill) return { model: 'unknown', thinkingLevel: null, extendedThinking: false };
 
     const primary = pill.querySelector('.picker-primary-text');
@@ -96,7 +134,7 @@ function detectGeminiMode() {
     let labelText = '';
     const button = pill.closest('button');
     if (button) labelText = button.getAttribute('aria-label') || '';
-    const fromLabel = labelText.match(/currently\s+(.+?)$/i)?.[1] || '';
+    const fromLabel = labelText.match(/(?:currently\s+|当前模式为[“"]?)(.+?)[”"]?$/i)?.[1] || '';
 
     const model = primaryText || fromLabel || secondaryText || 'unknown';
     const thinkingLevel = detectThinkingLevel(
@@ -167,6 +205,8 @@ function getModelButton() {
     if (parentButton && isVisible(parentButton)) return parentButton;
     if (isVisible(pill)) return pill;
   }
+  const localized = document.querySelector('button[aria-label*="打开模式选择器"], button[aria-label*="Open mode picker" i]');
+  if (localized && isVisible(localized)) return localized;
   return [...deepQueryAll('button, [role="button"]')].find((el) => {
     if (!isVisible(el)) return false;
     const hay = [el.getAttribute('aria-label'), el.getAttribute('title'),
@@ -388,16 +428,22 @@ async function waitForGeminiReady(timeoutMs = 30_000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     const input = findInput();
-    const pill = document.querySelector('[data-test-id="logo-pill-label-container"]');
-    const newChat = findNewChatButton();
-    if (input && pill && newChat) {
+    const pill = getModelButton();
+    if (!input && location.pathname === '/') {
+      const regionalNotice = (document.body.innerText || '').match(/Gemini 目前不支持你所在的地区。?|Gemini (?:isn't|isn’t|is not) (?:currently )?(?:supported|available) in your (?:country|region|location)/i);
+      if (regionalNotice) return {ok:false,code:'service_unavailable',text:regionalNotice[0]};
+    }
+    if (input && pill) {
       return { ok: true, text: 'Gemini is ready', version: GEMINI_BRIDGE_VERSION };
     }
     await sleep(250);
   }
+  const unavailable = (document.body.innerText || '').match(/Gemini (?:isn.t|is not) (?:currently )?available in your (?:country|region)|(?:你|您)(?:所在)?的(?:国家|地区).{0,20}(?:无法使用|尚未推出|不支持)|目前(?:无法|尚未能)在.{0,20}(?:国家|地区)使用/i);
+  if (unavailable) return {ok:false,code:'service_unavailable',text:unavailable[0]};
   return {
     ok: false,
-    text: `Gemini did not finish loading (composer=${!!findInput()}, modelSelector=${!!document.querySelector('[data-test-id="logo-pill-label-container"]')}, newChat=${!!findNewChatButton()}).`,
+    code: document.querySelector('a[href*="accounts.google.com/ServiceLogin"],a[href*="accounts.google.com/signin"]') ? 'login_required' : 'page_unready',
+    text: `Gemini did not finish loading (composer=${!!findInput()}, modelSelector=${!!getModelButton()}, newChat=${!!findNewChatButton()}).`,
   };
 }
 
@@ -417,7 +463,8 @@ function findNewChatButton() {
     if (!isVisible(el)) return false;
     const hay = [el.getAttribute('aria-label'), el.getAttribute('title'),
       el.innerText, el.getAttribute('data-test-id')].join(' ').toLowerCase();
-    return /new chat|new conversation|start new/.test(hay);
+    return /new chat|new conversation|start new/.test(hay) ||
+      [el.getAttribute('aria-label'), el.getAttribute('title'), el.innerText].some(text => text?.trim() === '发起新对话');
   }) || null;
 }
 
@@ -434,7 +481,7 @@ async function startNewChat() {
   while (Date.now() - started < 12_000) {
     await sleep(200);
     const input = findInput();
-    const pill = document.querySelector('[data-test-id="logo-pill-label-container"]');
+    const pill = getModelButton();
     const users = document.querySelectorAll('user-query').length;
     if (input && pill && users === 0) {
       return { ok: true, text: 'Started a new Gemini chat for this session.', mode: detectGeminiMode() };
@@ -450,49 +497,91 @@ async function startNewChat() {
 
 // ── Prompt execution ───────────────────────────────────────────
 
-async function executeGeminiPrompt(prompt, requestId, files) {
-  if (activeRequest) {
-    replyToServer({
-      ok: false,
-      text: `Error: this Gemini tab is already handling request ${activeRequest.requestId}. Wait for it to finish or call refresh_gemini_chat.`,
-      requestId,
-    });
-    return;
-  }
-  activeRequest = { requestId, started: Date.now(), cancelled: false };
+function promptStatus(requestId) {
+  const request = activeRequest?.requestId === requestId ? activeRequest : lastRequest;
+  if (!request || request.requestId !== requestId) return { requestId, phase: 'unknown' };
+  const { phase, lastProgressAt, observedAt, result } = request;
+  return { requestId, phase, lastProgressAt, observedAt, result, conversationUrl: request.conversationUrl };
+}
+
+function startGeminiPrompt({ expected, prompt, requestId, bindingId, files = [] }) {
+  const known = promptStatus(requestId);
+  if (known.phase !== 'unknown') return known;
+
+  let error;
+  if (seenRequestIds.has(requestId)) error = 'Request already handled; its result is no longer cached.';
+  else if (!matchesCurrentAccount(expected)) error = 'Cannot confirm target Gemini account. Nothing sent. '
+    + JSON.stringify(currentAccount(expected));
+  else if (activeRequest) error = `This Gemini tab is already handling request ${activeRequest.requestId}.`;
+  if (error) return { requestId, phase: 'failed', result: { requestId, ok: false, text: `Error: ${error}` } };
+
+  const started = Date.now();
+  const request = { requestId, bindingId, expected, started, phase: 'preparing', lastProgressAt: started };
+  seenRequestIds.add(requestId);
+  activeRequest = request;
+  void executeGeminiPrompt(request, prompt, files);
+  return promptStatus(requestId);
+}
+
+function markProgress(request, phase) {
+  if (phase !== request.phase) console.log(`[Gemini Bridge] ${request.requestId} ${phase} +${Date.now() - request.started}ms`);
+  request.phase = phase;
+  request.lastProgressAt = Date.now();
+}
+
+async function executeGeminiPrompt(request, prompt, files) {
+  const { requestId, started } = request;
   try {
-    const result = await doInject(prompt, requestId, files);
-    replyToServer({ ...result, ok: true, requestId });
+    const result = await doInject(request, prompt, files);
+    throwIfCancelled();
+    request.result = { ...result, ok: true, requestId };
+    markProgress(request, 'completed');
   } catch (e) {
-    if (!activeRequest.cancelled) {
-      console.error('[Gemini Bridge] Error:', e.message);
-      replyToServer({
-        ok: false,
-        text: `Error: ${e.message}`,
-        requestId,
-        mode: detectGeminiMode(),
-        elapsedMs: Date.now() - activeRequest.started,
-      });
-    }
+    const text = `Error [${requestId}, ${request.phase}]: ${e.message}`;
+    console.error('[Gemini Bridge]', text);
+    const phaseCode = ['submitting','generating','waiting_for_response','collecting_attachments'].includes(request.phase) ? 'submission_uncertain' : 'before_submit';
+    request.result = { requestId, ok: false, code: e.code || phaseCode, text, conversationUrl: request.conversationUrl,
+      mode: detectGeminiMode(), elapsedMs: Date.now() - started };
+    markProgress(request, 'failed');
   } finally {
+    lastRequest = request;
     activeRequest = null;
   }
+  void replyToServer(request.result);
 }
 
 function throwIfCancelled() {
-  if (activeRequest?.cancelled) throw new Error('Cancelled by refresh_gemini_chat.');
+  if (activeRequest?.cancelled) throw new Error('Gemini request was cancelled.');
 }
 
 function countUserQueries() {
   return document.querySelectorAll('user-query').length;
 }
 
-function lastModelResponse() {
-  const nodes = [...document.querySelectorAll('model-response')];
-  return nodes.length ? nodes[nodes.length - 1] : null;
+function taskModeControls() {
+  const buttons = [...document.querySelectorAll('button[aria-pressed]')].filter(isVisible);
+  const label = el => (el.innerText || el.getAttribute('aria-label') || '').trim();
+  const task = buttons.find(el => /^(任务|Task)$/i.test(label(el)));
+  const chat = buttons.find(el => /^(对话|Chat)$/i.test(label(el)));
+  return { task, selected: !!(task && chat && task.getAttribute('aria-pressed') === 'true' &&
+    chat.getAttribute('aria-pressed') === 'false') };
 }
 
-async function doInject(prompt, requestId, files) {
+async function selectTaskMode() {
+  const state = taskModeControls();
+  if (state.selected) return;
+  if (!state.task) throw Error('Task mode control unavailable. Nothing sent.');
+  state.task.click();
+  const until = Date.now() + 4000;
+  while (Date.now() < until) {
+    if (taskModeControls().selected) return;
+    await sleep(150);
+  }
+  throw Error('Gemini did not confirm Task mode. Check Task setup on the webpage. Nothing sent.');
+}
+
+async function doInject(request, prompt, files) {
+  await selectTaskMode();
   const mode = detectGeminiMode();
   if (!mode.model || mode.model === 'unknown') {
     throw new Error(
@@ -500,24 +589,9 @@ async function doInject(prompt, requestId, files) {
       + 'Reload the tab or call refresh_gemini_chat before sending this prompt.'
     );
   }
-  const highThinking = mode.thinkingLevel === 'high' || mode.extendedThinking;
-  const responseTimeoutMs = highThinking ? 540_000 : 280_000;
-  const t0 = Date.now();
-  const mark = (label) => console.log(`[Gemini Bridge] ${label} +${Date.now() - t0}ms`);
-  console.log(`[Gemini Bridge] Mode: ${mode.model}/${mode.thinkingLevel || 'unknown'}, timeout: ${responseTimeoutMs / 1000}s`);
-
   let inputEl = findInput();
   if (!inputEl) throw new Error('Gemini composer not found. Reload the tab or call refresh_gemini_chat.');
-
-  const previousModel = lastNonEmptyModelResponse();
-  const before = {
-    user: lastUserQuery(),
-    userText: userQueryText(lastUserQuery()),
-    model: previousModel,
-    modelText: previousModel ? extractResponseText(previousModel) : '',
-    container: lastConversationContainer(),
-    users: countUserQueries(),
-  };
+  if (isGenerating()) throw new Error('Gemini is still generating a previous response. Nothing sent.');
 
   // Always start from a clean Quill state. Chrome can restore a draft into the
   // DOM without updating Quill's/Angular's model, which makes Send a no-op.
@@ -531,18 +605,17 @@ async function doInject(prompt, requestId, files) {
   }
 
   if (Array.isArray(files) && files.length > 0) {
+    markProgress(request, 'uploading');
     await attachFiles(files);
-    mark('files attached');
     await waitForUploads(files.map((f) => f.name));
-    mark('uploads ready');
     // Uploading can re-render the composer; never keep a stale element.
     inputEl = findInput();
     if (!inputEl) throw new Error('Gemini composer disappeared after attaching files.');
   }
 
+  markProgress(request, 'composing');
   await pastePrompt(inputEl, prompt, { clear: false });
   await waitForComposerText(prompt, 3000);
-  mark('prompt inserted');
 
   let sendBtn = await waitForSendButton(3000);
   if (!sendBtn) {
@@ -554,7 +627,6 @@ async function doInject(prompt, requestId, files) {
     await pastePrompt(inputEl, prompt, { clear: files.length === 0 });
     await waitForComposerText(prompt, 3000);
     sendBtn = await waitForSendButton(3000);
-    mark('prompt reinserted');
   }
   if (!sendBtn) {
     throw new Error(
@@ -563,31 +635,50 @@ async function doInject(prompt, requestId, files) {
     );
   }
 
-  const submitted = await submitPrompt(prompt, before, 9000, sendBtn);
-  if (!submitted) {
-    throw new Error(
-      'Gemini did not submit the prompt after click + Enter fallback. '
-      + 'The composer still contains the text. Reload the tab or call refresh_gemini_chat.'
-    );
+  throwIfCancelled();
+  const users = [...document.querySelectorAll('user-query')];
+  const earlierResponses = [...document.querySelectorAll(RESPONSE_SELECTOR)];
+  const before = {
+    users: users.length,
+    lastUser: users.at(-1),
+    responses: new Set(earlierResponses),
+    lastText: extractResponseText(earlierResponses.at(-1)),
+  };
+  markProgress(request, 'submitting');
+  // Once clicked, the submission is ambiguous until the turn renders. Clicking again can duplicate it.
+  if (!taskModeControls().selected) throw Error('Task mode is no longer selected. Nothing sent.');
+  const account = currentAccount(request.expected);
+  if (!account.ok) throw Error('Account changed before submission. Nothing sent. ' + JSON.stringify(account));
+  if (request.bindingId) {
+    const key = 'intent:' + request.bindingId;
+    const existing = (await chrome.storage.local.get(key))[key];
+    if (existing) throw Error('This project submission already has a recorded click intent.');
+    await chrome.storage.local.set({[key]: {requestId: request.requestId, savedAt: Date.now()}});
   }
-  mark('prompt submitted');
+  sendBtn.click();
+  const { response, text } = await waitForCurrentResponse(request, prompt, before);
 
-  const responseEl = await waitForNewModelResponse(before, prompt, 75_000);
-  mark('response container ready');
-
-  const text = await waitForStableResponse(
-    responseEl, responseTimeoutMs, mark, before.modelText, before.users > 0
-  );
-  if (!text) throw new Error('No response text extracted from Gemini.');
-  mark('response received');
-
-  const attachments = await extractAttachments(responseEl);
+  markProgress(request, 'collecting_attachments');
+  let timer;
+  let attachments = [];
+  try {
+    attachments = await Promise.race([
+      extractAttachments(response),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Attachment collection timed out after 15s.')), ATTACHMENT_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (error) {
+    console.warn(`[Gemini Bridge] ${request.requestId} ${error.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
 
   return {
     text,
-    mode: detectGeminiMode(),
+    mode: { ...detectGeminiMode(), taskModeAtSubmit: true },
     attachments,
-    elapsedMs: Date.now() - t0,
+    elapsedMs: Date.now() - request.started,
     tabUrl: location.href,
   };
 }
@@ -763,223 +854,241 @@ async function waitForSendButton(timeoutMs = 2500) {
   return null;
 }
 
-function dispatchEnter(el) {
-  const init = {
-    key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
-    bubbles: true, cancelable: true, composed: true,
-  };
-  for (const type of ['keydown', 'keypress', 'keyup']) {
-    try { el.dispatchEvent(new KeyboardEvent(type, init)); } catch {}
+function currentUserQuery(before, prompt, bindingId) {
+  const users = [...document.querySelectorAll('user-query')];
+  if (bindingId) {
+    const matching = users.filter(user => hasBinding(user,bindingId));
+    return matching.length === 1 && matching[0] !== before.lastUser ? matching[0] : null;
   }
-}
-
-function lastUserQuery() {
-  const nodes = [...document.querySelectorAll('user-query')];
-  return nodes.length ? nodes[nodes.length - 1] : null;
-}
-
-function userQueryText(node) {
-  return (node?.innerText || '').replace(/\s+/g, ' ').trim();
-}
-
-function userQueryContains(prompt, node = lastUserQuery()) {
-  if (!node) return false;
-  const text = userQueryText(node);
-  const needle = prompt.replace(/\s+/g, ' ').trim().slice(0, 40);
-  if (!needle) return false;
-  return text.includes(needle);
-}
-
-async function submissionObserved(prompt, before, timeoutMs) {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    throwIfCancelled();
-    const el = findInput();
-    const text = composerText(el);
-    const stillHasPrompt = text.includes(prompt.replace(/\s+/g, ' ').trim().slice(0, 40));
-    const last = lastUserQuery();
-    const newTurn = last && (last !== before.user || userQueryText(last) !== before.userText);
-    if (!stillHasPrompt && newTurn) {
-      if (userQueryContains(prompt, last)) return true;
-      // Long prompts can be collapsed in the UI; a new query plus a
-      // generating indicator is still proof that this prompt was accepted.
-      if (isGenerating()) return true;
-    }
-    await sleep(120);
-  }
-  return false;
-}
-
-async function submitPrompt(prompt, before, timeoutMs, sendBtn) {
-  const started = Date.now();
-  const send = sendBtn || findSendButton();
-  if (send) {
-    console.log('[Gemini Bridge] Clicking send button');
-    send.click();
-  } else {
-    console.log('[Gemini Bridge] Send button missing before click');
-  }
-  if (await submissionObserved(prompt, before, Math.min(2500, timeoutMs))) return true;
-
-  const el = findInput();
-  if (el) {
-    console.log('[Gemini Bridge] Trying Enter fallback');
-    dispatchEnter(el);
-  }
-  if (await submissionObserved(prompt, before, Math.min(2500, timeoutMs))) return true;
-
-  const send2 = findSendButton();
-  if (send2) {
-    console.log('[Gemini Bridge] Retrying send button');
-    send2.click();
-  }
-  const remaining = Math.max(1000, timeoutMs - (Date.now() - started));
-  return await submissionObserved(prompt, before, remaining);
+  const user = users[before.users];
+  if (users.length !== before.users + 1 || user === before.lastUser) return null;
+  // Gemini renders @Local Projects as a chip, changing the plain-text prefix.
+  // Expanded content may exist in the DOM even when the displayed prompt is collapsed.
+  const needle = prompt.replace(/\s+/g, ' ').trim().slice(0, 80);
+  return needle && [user.innerText, user.textContent].some((text) => text?.replace(/\s+/g, ' ').includes(needle)) ? user : null;
 }
 
 function isGenerating(container) {
-  const stop = [...document.querySelectorAll('button')].find((b) => {
-    if (!isVisible(b)) return false;
-    const label = (b.getAttribute('aria-label') || b.getAttribute('title') || '').toLowerCase();
-    return /stop response|stop generating/.test(label);
+  const stop = [...document.querySelectorAll('button, gem-icon-button.stop-button, [data-test-id="stop-response-button"]')].some((button) => {
+    if (!isVisible(button)) return false;
+    const label = button.getAttribute('aria-label') || button.getAttribute('title') || '';
+    return button.getAttribute('data-test-id') === 'stop-response-button'
+      || button.classList?.contains('stop-button')
+      || /stop (?:response|generating)|停止(?:生成|回答|回复|回应|响应)/i.test(label);
   });
-  if (stop) return true;
-  if (container && [...container.querySelectorAll('[role="progressbar"]')].some(isVisible)) return true;
-  const latest = lastModelResponse();
-  if (latest && [...latest.querySelectorAll('[role="progressbar"]')].some(isVisible)) return true;
-  return false;
-}
-
-function lastNonEmptyModelResponse() {
-  const nodes = [...document.querySelectorAll('model-response')];
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    if (extractResponseText(nodes[i]).trim()) return nodes[i];
-  }
-  return nodes.length ? nodes[nodes.length - 1] : null;
-}
-
-function lastConversationContainer() {
-  const nodes = [...document.querySelectorAll('conversation-container, .conversation-container')];
-  return nodes.length ? nodes[nodes.length - 1] : null;
-}
-
-function responsesAfter(user) {
-  const models = [...document.querySelectorAll('model-response')];
-  if (!user) return models;
-  return models.filter((m) => {
-    try {
-      return !!(user.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING);
-    } catch {
-      return false;
-    }
-  });
-}
-
-function containerMatchesPrompt(container, prompt) {
-  if (!container) return false;
-  const queries = [...container.querySelectorAll('user-query')];
-  const query = queries.length ? queries[queries.length - 1] : null;
-  return !!query && userQueryContains(prompt, query);
-}
-
-async function waitForNewModelResponse(before, prompt, timeoutMs) {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    throwIfCancelled();
-
-    // The cleanest pairing: Gemini wraps a turn in a conversation container.
-    // A new container for this turn cannot contain an old answer.
-    const container = lastConversationContainer();
-    if (container && container !== before.container
-        && !(before.model && container.contains(before.model))
-        && containerMatchesPrompt(container, prompt)) {
-      const inside = container.querySelector('model-response');
-      if (inside) return inside;
-    }
-
-    const user = lastUserQuery();
-    const newTurn = !!user && (user !== before.user || userQueryText(user) !== before.userText);
-    const after = responsesAfter(user);
-    let candidate = after.length ? after[after.length - 1] : null;
-
-    // Some layouts order the response before the query in the DOM. Use the
-    // visual position as a second signal: the answer is below its query.
-    if (user) {
-      const userRect = user.getBoundingClientRect();
-      const visual = [...document.querySelectorAll('model-response')].filter((m) => {
-        const r = m.getBoundingClientRect();
-        return r.height > 0 && r.top >= userRect.top - 5;
-      });
-      if (visual.length > 0) candidate = visual[visual.length - 1];
-    }
-
-    if (candidate && (newTurn || candidate !== before.model)) return candidate;
-
-    await sleep(150);
-  }
-
-  const container = lastConversationContainer();
-  if (container && container !== before.container
-      && !(before.model && container.contains(before.model))
-      && containerMatchesPrompt(container, prompt)) {
-    const inside = container.querySelector('model-response');
-    if (inside) return inside;
-  }
-  throw new Error('Gemini accepted the prompt but never created a response for it. The UI may have changed.');
+  return stop || !!container && [...container.querySelectorAll('[role="progressbar"]')].some(isVisible);
 }
 
 function extractResponseText(container) {
   if (!container) return '';
-  const md = container.querySelector(
-    'model-response-content .markdown, message-content .markdown, .response-container .markdown, .markdown'
-  );
-  let text = md?.innerText?.trim() || '';
-  if (!text) {
-    const clone = container.cloneNode(true);
-    clone.querySelectorAll('thinking-overlay, .thinking, [class*="thought"]').forEach((el) => el.remove());
-    text = (clone.innerText || '').trim();
+  const answer = [...container.querySelectorAll('.markdown')].find((node) => isVisible(node) && !node.closest(THOUGHT_SELECTOR))
+    || container.querySelector('message-content, model-response-content') || container;
+  // innerText on a live element retains the visible paragraph and list breaks.
+  let text = answer.innerText || '';
+  for (const node of answer.querySelectorAll(THOUGHT_SELECTOR + ', button, [role="toolbar"]')) {
+    if (!isVisible(node)) continue;
+    const chromeText = node.innerText?.trim();
+    if (chromeText) text = text.replace(chromeText, '');
   }
-  return text.replace(/^Gemini said\s*/i, '').trim();
+  return text.replace(/^\s*(?:Gemini said|Gemini 说)[ \t]*(?:[:：]|\r?\n)\s*/i, '').trim();
 }
 
-async function waitForStableResponse(container, timeoutMs, mark, baselineText = '', requireProof = false) {
-  const started = Date.now();
-  let last = '';
-  let stableSince = 0;
-  let changedFromBaseline = false;
-  let sawGenerating = false;
-  const initial = extractResponseText(container);
-  // A new turn can briefly render with the previous answer in place, and a
-  // placeholder from an earlier turn can make the text baseline empty. In an
-  // existing conversation, never accept non-empty initial text without a real
-  // generation signal or a text change.
-  const needsProof = !!initial && (initial === baselineText || requireProof);
-  // A short settle window is enough now that pairing requires this prompt's
-  // container and either a generation signal or a text change.
-  const minWaitMs = 1000;
+function responseForQuery(query, before, turn) {
+  const candidates = (turn || document).querySelectorAll(RESPONSE_SELECTOR);
+  let emptyResponse;
+  for (const response of candidates) {
+    if (before.responses.has(response) || !isVisible(response) || query.contains(response)
+      || response.contains(query) || response.closest(THOUGHT_SELECTOR)) continue;
+    if (!turn && !(query.compareDocumentPosition(response) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
 
-  while (Date.now() - started < timeoutMs) {
+    const text = extractResponseText(response);
+    // On layouts paired only by DOM order, an old response can be re-mounted after the query.
+    if (!turn && text && text === before.lastText) continue;
+    if (text) return { response, text };
+    emptyResponse ||= response;
+  }
+  return { response: emptyResponse, text: '' };
+}
+
+function hasBinding(query, bindingId) {
+  const marker = 'bindingId="' + bindingId + '"';
+  return [query.innerText, query.textContent].some(text => text?.includes(marker));
+}
+
+function finishedAnswerControl(turn) {
+  return turn?.querySelector(
+    'message-actions copy-button, [data-test-id="copy-response-button"], [data-test-id="thumb-up-button"],' +
+    ' button[aria-label="Copy response" i], button[aria-label="Good response" i],' +
+    ' button[aria-label="复制回答"], button[aria-label="复制回复"], button[aria-label="复制回答内容"],' +
+    ' model-response button[aria-label="答得好"], model-response button[aria-label="复制"],' +
+    ' model-response button[aria-label="Good response" i]'
+  );
+}
+
+function requestedToolPermission(text) {
+  const header = text?.trim().replace(/^(?:needs? confirmation|需要确认)\s+/i, '');
+  const card = /^Local Projects\s+(?:要允许 Gemini 使用[“"]([^”"\n]+)[”"]吗[？?]|Allow Gemini to use ["“]([^”"\n]+)[”"]\?)/i.exec(header);
+  return card?.[1] || card?.[2];
+}
+
+const persistentApproval = /^(?:始终允许|一律允许|总是允许|always allow)$/i;
+const singleApproval = /^(?:允许|允许一次|本次允许|allow|allow once)$/i;
+
+const actionHeading = /^(?:[您你]?确定要继续执行此操作吗[？?]|are you sure you want to (?:proceed|continue)(?: with this action)?\?)/i;
+const actionWarning = /this action has been flagged as potentially unsafe|请审核你认为可能敏感的操作和信息|此操作已被标记为可能不安全/i;
+
+function turnApproval(turn, text) {
+  const cards = [...(turn?.querySelectorAll('remy-confirmation-card-v2, gem-banner.remy-confirmation-card-v2') || [])];
+  // After a choice Gemini hides the old card, but its warning remains in textContent.
+  if ((actionHeading.test(text.trim()) && actionWarning.test(text)) ||
+      cards.some(card => actionWarning.test(card.textContent || card.innerText))) {
+    return {state:'action_approval_required'};
+  }
+  const card = cards.find(node => requestedToolPermission(node.innerText));
+  const tool = requestedToolPermission(card?.innerText || text);
+  if (tool) return {state:'tool_approval_required', reason:tool, card};
+}
+
+// Gemini appends each tool consent as a user turn. Its successor can hold the
+// next tool prompt or the final answer, while the original card stays visible.
+function latestApprovalQuery(query) {
+  const queries = [...document.querySelectorAll('user-query')];
+  for (let i = queries.indexOf(query) + 1; i < queries.length; i++) {
+    const next = queries[i];
+    const label = (next.innerText || next.textContent || '').trim().replace(/\s+/g, ' ');
+    const choice = /^(?:你说|you said) (.+?)\s*\1$/i.exec(label)?.[1] || label;
+    const turn = query.closest('conversation-container, .conversation-container');
+    if (turn?.querySelectorAll('user-query').length !== 1) break;
+    const {text} = responseForQuery(query, {responses:new Set()}, turn);
+    const approval = turnApproval(turn, text);
+    if (approval?.state === 'action_approval_required') {
+      if (!/^(?:继续|确认|允许|不允许|取消|拒绝|(?:yes, )?(?:continue|proceed)|allow|don't allow|cancel|deny)$/i.test(choice)) break;
+    } else if (!approval?.card || !(persistentApproval.test(choice) || singleApproval.test(choice))) break;
+    query = next;
+  }
+  return query;
+}
+
+function allowProjectTool(card, request) {
+  if (!card || !request.bindingId || !matchesCurrentAccount(request.expected)) return false;
+  if (request.approval?.card === card) return Date.now() - request.approval.at < 60000;
+  const buttons = [...card.querySelectorAll('button, [role="button"]')].filter(button =>
+    isVisible(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true');
+  const findChoice = pattern => buttons.find(button =>
+    [button.innerText, button.getAttribute('aria-label')].some(label => pattern.test(label?.trim())));
+  const allow = findChoice(persistentApproval) || findChoice(singleApproval);
+  if (!allow) return false;
+  request.approval = {card, at:Date.now()};
+  allow.click();
+  markProgress(request, 'approving_tool');
+  return true;
+}
+
+function readSavedTurn({ expected, bindingId, originalRequestId, conversationId }) {
+  const here = location.href.match(/^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/([\w-]+)(?:[?#]|$)/);
+  if (here?.[1] !== conversationId) return {state:'unverified',reason:'conversation_mismatch'};
+  const account = currentAccount(expected);
+  if (!account.ok) return {state:'unverified',reason:account.reason};
+  const queries = [...document.querySelectorAll('user-query')].filter(q => hasBinding(q, bindingId));
+  if (queries.length !== 1) return {state:'unverified',reason:'binding_count_' + queries.length};
+  const cached = promptStatus(originalRequestId);
+  if (cached.result?.ok) return { state: 'ready', text: cached.result.text };
+  if (activeRequest?.requestId === originalRequestId) return { state: 'running' };
+  // After a reload the original DOM baseline is gone. Require a single paired turn and a finished-answer control.
+  const query = latestApprovalQuery(queries[0]);
+  const turn = query.closest('conversation-container, .conversation-container');
+  if (turn?.querySelectorAll('user-query').length !== 1) return {state:'unverified',reason:'turn_not_paired'};
+  const { text, response } = responseForQuery(query, { responses: new Set() }, turn);
+  const approval = turnApproval(turn, text);
+  if (approval) return {state:approval.state, reason:approval.reason};
+  if (isGenerating(response)) return {state:'running',reason:'generating'};
+  if (!text) return {state:'running',reason:'no_answer'};
+  const finished = finishedAnswerControl(turn);
+  return text && finished ? { state: 'ready', text } : {state:'unverified',reason:'no_completion_control'};
+}
+
+async function waitForCurrentResponse(request, prompt, before) {
+  let lastText = '';
+  let lastThought = '';
+  let wasGenerating = false;
+  let sawResponse = false;
+  let idleSince = null;
+  let pendingPermission;
+
+  while (true) {
     throwIfCancelled();
-    if (isGenerating(container)) sawGenerating = true;
-    const current = extractResponseText(container);
-    if (current) {
-      if (current !== last) {
-        last = current;
-        stableSince = Date.now();
+    const now = Date.now();
+    const query = currentUserQuery(before, prompt, request.bindingId);
+    if (!query) {
+      const submitting = request.phase === 'submitting';
+      const submissionLimit = request.bindingId ? PROJECT_SUBMISSION_TIMEOUT_MS : SUBMISSION_TIMEOUT_MS;
+      const limit = submitting ? submissionLimit : MISSING_TURN_TIMEOUT_MS;
+      if (now - (request.observedAt ?? request.lastProgressAt) >= limit) {
+        throw new Error(submitting
+          ? `The current prompt did not appear on the page within ${limit / 1000}s after clicking Send. Submission is uncertain.`
+          : 'The submitted turn is no longer the latest turn on this page.');
       }
-      if (baselineText && current !== baselineText) changedFromBaseline = true;
-      const proven = !needsProof || changedFromBaseline || sawGenerating
-        || Date.now() - started >= 15_000;
-      const settled = Date.now() - started >= minWaitMs;
-      if (proven && settled && !isGenerating(container) && Date.now() - stableSince >= 1200) {
-        mark('response stable');
-        return current;
+      idleSince = null;
+      await sleep(250);
+      continue;
+    }
+
+    // Research may queue or run silently. Only renew while this exact turn is still present.
+    request.observedAt = now;
+    if (!request.conversationUrl && /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[\w-]+(?:[?#]|$)/.test(location.href)) {
+      request.conversationUrl = location.href.split(/[?#]/, 1)[0];
+    }
+    if (request.bindingId && request.conversationUrl && !request.checkpointAttempted && hasBinding(query, request.bindingId)) {
+      try {
+        await chrome.storage.local.set({ ['turn:' + request.bindingId]: {
+          requestId: request.requestId, url: request.conversationUrl, savedAt: now,
+        } });
+        request.checkpointAttempted = true;
+      } catch (error) {
+        console.warn(`[Gemini Bridge] Cannot save restart checkpoint for ${request.requestId}: ${error.message}`);
       }
     }
+    const answerQuery = request.bindingId ? latestApprovalQuery(query) : query;
+    const container = answerQuery.closest('conversation-container, .conversation-container');
+    const turn = container?.querySelectorAll('user-query').length === 1 ? container : null;
+    const { response, text } = responseForQuery(answerQuery, before, turn);
+    const approval = turnApproval(turn, text);
+    if (approval?.state === 'action_approval_required') {
+      throw Object.assign(Error('Gemini 等待人工审核敏感操作，请打开原对话：' + (request.conversationUrl || location.href)), {code:approval.state});
+    }
+    if (approval) {
+      // The permission text can render before Gemini enables its buttons.
+      if (pendingPermission?.query !== answerQuery) pendingPermission = {query: answerQuery, since: now};
+      if (allowProjectTool(approval.card, request) ||
+          (request.bindingId && now - pendingPermission.since < 5000)) {
+        idleSince = null;
+        await sleep(250);
+        continue;
+      }
+      throw Object.assign(Error('请在原 Gemini 对话确认 Local Projects 工具 ' + approval.reason + '：' + location.href), {code:approval.state});
+    }
+    pendingPermission = null;
+    const generating = isGenerating(response);
+    const thought = [...((turn || response)?.querySelectorAll(THOUGHT_SELECTOR) || [])]
+      .filter(isVisible)
+      .map((node) => (node.innerText || '').replace(/\b\d{1,2}:\d{2}\b/g, '').trim())
+      .join('\n');
+    const phase = generating || text ? 'generating' : 'waiting_for_response';
+    if (phase !== request.phase || (response && !sawResponse) || generating !== wasGenerating
+      || (text && text !== lastText) || (thought && thought !== lastThought)) {
+      markProgress(request, phase);
+    }
+    sawResponse ||= !!response;
+    wasGenerating = generating;
+    lastThought = thought;
+
+    if (generating || !text) idleSince = null;
+    else if (idleSince === null || text !== lastText) idleSince = now;
+    if (idleSince !== null && now - idleSince >= 1200 && (!request.bindingId || finishedAnswerControl(turn))) return { response, text };
+    lastText = text;
+
     await sleep(250);
   }
-  if (last && (changedFromBaseline || sawGenerating || !needsProof)) return last;
-  return '';
 }
 
 // ── File uploads ───────────────────────────────────────────────
