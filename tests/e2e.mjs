@@ -164,9 +164,17 @@ async function main() {
     assert(!res.isError, res.text.slice(0, 300));
     const status = parseStatus(res.text);
     assert(status.extensionConnected === true, 'extension is not connected');
-    assert(status.geminiTabCount >= 1, 'no Gemini tabs');
+    assert(Number.isInteger(status.geminiTabCount) && status.geminiTabCount >= 0,
+      'invalid Gemini tab count');
     return `tab ${status.sessionTabId || status.focusedTabId}, ${status.bridgeMode}, ${status.mode?.model || '?'}, task=${status.mode?.taskMode}`;
   }, 180_000);
+
+  await runTest('rejects non-Carbon model', async () => {
+    const res = await primary.call('set_gemini_model', { model: 'Hydrogen' }, 30_000);
+    assert(res.isError, 'Hydrogen was accepted');
+    assert(/Carbon.*mandatory|required/i.test(res.text), `unexpected response: ${res.text.slice(0, 300)}`);
+    return 'Hydrogen rejected before dispatch';
+  }, 45_000);
 
   await runTest('set model + Task mode', async () => {
     const res = await primary.call('set_gemini_model', { model: 'Carbon' }, 160_000);

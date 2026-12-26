@@ -104,4 +104,15 @@ test('model picker ignores the upload menu and selects Carbon from a real mode m
   const selected = await vm.runInContext('setGeminiMode("Carbon")', context);
   assert.equal(selected.ok, true);
   assert.match(selected.text, /Carbon/i);
+
+  model = 'Hydrogen';
+  menuVisible = false;
+  currentItems = [item('Carbon', () => { model = 'Carbon'; })];
+  const forced = await vm.runInContext('setGeminiMode()', context);
+  assert.equal(forced.ok, true);
+  assert.equal(model, 'Carbon');
+
+  const rejected = await vm.runInContext('setGeminiMode("Hydrogen")', context);
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.text, /Carbon is required/i);
 });

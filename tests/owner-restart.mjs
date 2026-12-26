@@ -61,10 +61,16 @@ async function exerciseRestart(t, pendingApproval) {
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [server],
     env: { ...env, GEMINI_BRIDGE_PROXY_ONLY: '1', GEMINI_BRIDGE_DAEMON: '0' }, stderr: 'ignore' }));
   const bindingId = '2e106494-0d7a-4e7c-b1aa-55424e9094bc';
-  const submitted = once(browser, 'message');
   const reply = client.callTool({ name: 'ask_gemini_web',
     arguments: { binding_id: bindingId, prompt: 'bindingId="' + bindingId + '" test' } });
-  const ask = JSON.parse((await submitted)[0]);
+  const nextBrowserMessage = async () => JSON.parse((await once(browser, 'message'))[0]);
+  let ask = await nextBrowserMessage();
+  if (ask.action === 'setMode') {
+    assert.equal(ask.model, 'Carbon');
+    browser.send(JSON.stringify({ requestId: ask.requestId, ok: true,
+      text: 'Carbon is selected. Task mode is selected.' }));
+    ask = await nextBrowserMessage();
+  }
   assert.equal(ask.action, 'ask');
   assert.equal(ask.bindingId, bindingId);
   await stopOwner();

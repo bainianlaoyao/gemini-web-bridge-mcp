@@ -98,7 +98,7 @@ function fixture({ parallelTabs = false, dedicated = false, account = dedicated 
     return wrapper;
   }
   const page = { generating: false, clicks: 0, onClick() {}, dropPush: true, dropAck: false, loseStatus: false,
-    taskMode: true, onSelectTask() { this.taskMode = true; }, onCompose() {} };
+    taskMode: true, model: 'Carbon', onSelectTask() { this.taskMode = true; }, onCompose() {} };
   const stop = { ...element(), getAttribute: (name) => name === 'aria-label' ? 'Stop generating' : null };
   const modeButtons = ['Task', 'Chat'].map((label) => ({
     ...element(label),
@@ -137,7 +137,7 @@ function fixture({ parallelTabs = false, dedicated = false, account = dedicated 
   });
   vm.runInContext(extension('content.js'), content);
   vm.runInContext(`
-    detectGeminiMode = () => ({ model: 'test' });
+    detectGeminiMode = () => ({ model: page.model, thinkingLevel: null, extendedThinking: false });
     findInput = () => editor;
     getModelButton = () => editor;
     pastePrompt = async (editor, prompt) => { editor.innerText = prompt; page.onCompose(); };
@@ -521,6 +521,16 @@ test('does not send when Task cannot be activated or selection changes before su
     assert.equal(page.clicks, 0);
     assert.equal(outgoing.find(x => x.requestId === state).ok, false);
   }
+});
+
+test('does not send when Carbon changes before submission', async () => {
+  const { page, advance, ask, outgoing } = fixture();
+  page.onCompose = () => { page.model = 'Hydrogen'; };
+  await ask('switch-to-carbon-alternative', 'Hello');
+  await advance(7000);
+  assert.equal(page.clicks, 0);
+  assert.equal(outgoing.find(x => x.requestId === 'switch-to-carbon-alternative').ok, false);
+  assert.match(outgoing.find(x => x.requestId === 'switch-to-carbon-alternative').text, /Carbon/i);
 });
 
 test('relays the usual content push once without waiting for a status poll', async () => {
