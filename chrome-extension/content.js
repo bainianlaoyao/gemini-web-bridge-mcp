@@ -135,7 +135,12 @@ function sleep(ms) {
 }
 
 function taskModePageKey() {
-  return location.href.split(/[?#]/)[0];
+  // Gemini changes /app into /app/<conversation-id> after the first send.
+  // Keep the Task confirmation for that same SPA route family. New-chat
+  // explicitly clears it before selecting Task again.
+  const href = String(location.href || '').split(/[?#]/)[0];
+  const appRoute = href.match(/^(https?:\/\/[^/]+)\/(?:u\/\d+\/)?app(?:\/|$)/i);
+  return appRoute ? `${appRoute[1]}/app` : href;
 }
 
 function clearTaskModeConfirmation() {

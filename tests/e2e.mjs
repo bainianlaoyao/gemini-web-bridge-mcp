@@ -110,16 +110,24 @@ function record(name, ok, detail, ms) {
 
 async function runTest(name, fn, timeoutMs) {
   const started = Date.now();
+  let timeout;
   try {
     const detail = await Promise.race([
       fn(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`test timed out after ${Math.round(timeoutMs / 1000)}s`)), timeoutMs)),
+      new Promise((_, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error(`test timed out after ${Math.round(timeoutMs / 1000)}s`)),
+          timeoutMs,
+        );
+      }),
     ]);
     record(name, true, detail || '', Date.now() - started);
     return true;
   } catch (e) {
     record(name, false, e.message, Date.now() - started);
     return false;
+  } finally {
+    if (timeout) clearTimeout(timeout);
   }
 }
 
