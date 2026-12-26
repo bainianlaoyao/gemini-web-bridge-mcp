@@ -30,8 +30,8 @@ Agent safety contract
    complete it.
 5. Do not enable a remote bind just to make installation easier. Use an SSH
    tunnel or an authenticated HTTPS relay for remote clients.
-6. Keep the Gemini page in Task mode. Do not send reasoning-effort fields to
-   the bridge. The page keeps its current thinking setting.
+6. Keep the Gemini page in Task mode with Carbon selected. The bridge enforces
+   Carbon before every request. Do not send reasoning-effort fields.
 7. Do not claim success until the health check and the exact-response smoke
    test below both pass.
 
@@ -48,8 +48,8 @@ Required:
 
 Optional:
 
-- A preferred Gemini model such as Carbon. The model must be selectable in the
-  signed-in Gemini account.
+- Carbon available in the signed-in Gemini account. The bridge requires Carbon
+  for every Task request.
 - A remote client that reaches the browser machine through an operator-managed
   SSH tunnel or HTTPS relay.
 
@@ -171,10 +171,9 @@ Run these checks through MCP:
 1. get_bridge_status
    Expected fields include extensionConnected=true, protocol=1, one Gemini tab,
    and busy=false.
-2. set_gemini_model with only the model field when a model change is required.
-   Example: {"model":"Carbon"}.
+2. set_gemini_model with no fields or {"model":"Carbon"}.
 3. get_bridge_status again.
-   The result must show Task mode selected and the requested model active.
+   The result must show Carbon active and Task mode selected.
 4. ask_gemini_web with this harmless prompt:
 
        Reply with exactly: BRIDGE_INSTALL_OK
@@ -184,9 +183,9 @@ Run these checks through MCP:
 Do not send thinking, thinking_level, or reasoning_effort arguments. The bridge
 keeps the current page thinking setting by design.
 
-If a model is unavailable, call the model-listing or status operation exposed by
-the current bridge version and use a selectable model reported by Gemini. Never
-click an upload menu item as a model selector.
+If Carbon is unavailable, stop and repair the Gemini account or extension before
+continuing. Do not substitute another model. Never click an upload menu item as
+a model selector.
 
 
 6. Optional remote relay profile
@@ -262,9 +261,10 @@ Extension disconnected:
   Open chrome://extensions, reload the extension, reopen Gemini, and retry
   get_bridge_status. Confirm the loaded directory is REPO_DIR\chrome-extension.
 
-Task mode unavailable:
+Task mode or Carbon unavailable:
   Stop before sending. Reload the Gemini tab, wait for the page to finish
-  loading, and retry the status check. Do not fall back to chat mode.
+  loading, and retry the status check. Do not fall back to chat mode or another
+  model.
 
 Port already in use:
   Inspect the owner process and existing MCP clients. Reuse the owner or choose

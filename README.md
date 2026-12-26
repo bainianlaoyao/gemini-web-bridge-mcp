@@ -35,7 +35,7 @@ Based on [Walkoud/gemini-browser-mcp](https://github.com/Walkoud/gemini-browser-
 
 Start with [INSTALL.txt](INSTALL.txt) when an agent is installing or verifying
 the bridge. It is the release installation contract and covers repository setup,
-browser extension loading, MCP configuration, Task-only verification, optional
+browser extension loading, Carbon Task verification, optional
 remote relay checks, and recovery. The process uses normal package installation
 and browser UI actions, so a separate installer script is not required.
 
@@ -45,7 +45,7 @@ and browser UI actions, so a separate installer script is not required.
 
 - **No Gemini API key** — uses the same web session you use manually.
 - **Per-session chats** — every MCP server process (one per agent session) gets its own Gemini tab and chat, so concurrent sessions never share a conversation. Messages to one tab are serialized, and the tab is activated while its prompt runs.
-- **Task mode** — the bridge selects Task and checks its state again immediately before sending. Prompts inherit the page's model and reasoning setting.
+- **Task mode with Carbon** — every request selects Carbon, selects Task, and checks both states again immediately before sending. Other models are rejected.
 - **File upload** — pass local file paths to the tool; text, code, PDF, images, documents, etc. are attached and the bridge waits for Gemini's upload chip before sending.
 - **Download generated files** — images and downloadable links from Gemini's response are saved to a local directory and returned as file paths.
 - **Multi-workspace safe** — one bridge owns port `8085`; other OpenCode workspaces automatically become proxies instead of fighting for the port.
@@ -130,7 +130,7 @@ npm install
 
 1. Open `https://gemini.google.com/app`
 2. Log in with the permitted Google account that has Gemini access
-3. Choose the model you want to use on the page. Make sure your account has finished setting up Task mode.
+3. Confirm that Carbon is available. The bridge selects Carbon and Task mode automatically.
 4. Keep the tab open
 
 ### 4. Configure OpenCode
@@ -223,7 +223,7 @@ If your Linux machine has a normal desktop session, Chrome runs natively. You do
 
 1. Install Google Chrome or Chromium.
 2. Load `chrome-extension/` at `chrome://extensions`.
-3. Open `https://gemini.google.com/app`, log in, choose a model such as Carbon if it is available, and select Task.
+3. Open `https://gemini.google.com/app` and log in. Carbon must be available in the account. The bridge selects Carbon and Task mode automatically.
 4. Install and configure the MCP as usual:
 
 ```bash
@@ -263,7 +263,7 @@ opencode mcp list
 #### On your laptop
 
 1. Load `chrome-extension/` as an unpacked extension in Chrome.
-2. Open `https://gemini.google.com/app`, log in, choose the model you want, and select Task.
+2. Open `https://gemini.google.com/app` and log in. Carbon must be available in the account. The bridge selects Carbon and Task mode automatically.
 3. Create an SSH tunnel from your laptop to the server:
 
 ```bash
@@ -322,7 +322,7 @@ From your laptop, tunnel the VNC port:
 ssh -L 5900:127.0.0.1:5900 user@your-server.example.com
 ```
 
-Then open a VNC viewer at `127.0.0.1:5900` (macOS: Finder → Go → Connect to Server → `vnc://127.0.0.1:5900`). Log in with the permitted Google account, choose the desired model, and select Task. Close the Chrome window and press Enter in the terminal.
+Then open a VNC viewer at `127.0.0.1:5900` (macOS: Finder → Go → Connect to Server → `vnc://127.0.0.1:5900`). Log in with the permitted Google account and confirm Carbon is available. The bridge selects Carbon and Task mode automatically. Close the Chrome window and press Enter in the terminal.
 
 The Chrome profile is stored at:
 
@@ -473,10 +473,10 @@ Reports extension connectivity and version, owner/proxy mode, this session id, i
 ### `refresh_gemini_chat`
 
 ```json
-{ "model": "Carbon" }
+{}
 ```
 
-Recovers a stuck or timed-out Gemini tab: cancels any in-flight prompt, reloads the page by default, starts a new Task session, and keeps the page's current reasoning setting. Set `reload_page: false` for a faster new-chat-only refresh. It returns only after recovery finishes. Invoke recovery explicitly after checking the original chat.
+Recovers a stuck or timed-out Gemini tab, reloads the page by default, starts a fresh Carbon Task session, and returns only after recovery finishes. Set `reload_page: false` for a faster new-chat-only refresh. Invoke recovery explicitly after checking the original chat.
 
 ### `set_gemini_model`
 
@@ -486,8 +486,8 @@ Recovers a stuck or timed-out Gemini tab: cancels any in-flight prompt, reloads 
 }
 ```
 
-- `model` — optional. The label in Gemini's selector: `Hydrogen` / `Everyday help`, `Neon` / `Deeper analysis`, `Carbon` / `Code & complex work`, or `Auto`. Legacy `Pro` / `Flash` still map onto the current labels.
-- Prompts run only in Gemini's verified Task mode. The bridge keeps the page's current reasoning setting and does not expose a reasoning-effort switch.
+- `model` — compatibility field. Use `Carbon` or omit it. Hydrogen, Neon, Auto, and other models are rejected.
+- Prompts run only in Gemini's verified Task mode with Carbon selected. The bridge does not expose a reasoning-effort switch.
 
 Returns the selected model Gemini reports after the change. If the Task control is missing or not selected, the call fails before sending a prompt.
 
@@ -497,16 +497,15 @@ Returns the selected model Gemini reports after the change. If the Task control 
 {
   "prompt": "string",
   "files": ["/absolute/path/to/file1", "/absolute/path/to/file2"],
-  "download_dir": "/absolute/path/to/downloads",
-  "model": "Carbon"
+  "download_dir": "/absolute/path/to/downloads"
 }
 ```
 
 - `prompt` — required. The text sent to Gemini.
 - `files` — optional. Local files to attach to the prompt.
 - `download_dir` — optional. Where returned attachments are saved. Defaults to the OS temp directory under `gemini-mcp-downloads`.
-- `model` — optional. Set it to request a model change before sending. Omitting it keeps the current page model. Reasoning settings stay unchanged.
-- Task mode is required. The bridge confirms the Task control immediately before submission and sends nothing when confirmation fails.
+- `model` — compatibility field. Use `Carbon` or omit it. The bridge selects Carbon before every request.
+- Carbon and Task mode are required. The bridge confirms both immediately before submission and sends nothing when either check fails.
 - The prompt is sent in the session's tab; the tab is activated first because Gemini ignores Send in a background tab.
 - If the submission outcome is uncertain, the bridge does not click again. Check the original conversation before retrying. Bound project turns can use `recover_project_turn` to read the original result without resubmitting.
 
@@ -528,13 +527,11 @@ Use ask_gemini_web with files ["requirements.md", "schema.sql"] to create an imp
 
 ### Model selection
 
-The Gemini web UI remains the source of truth, and the bridge drives only the model selector:
-
-- Call `set_gemini_model` to change the model.
-- Or pass `model` to `ask_gemini_web` to switch before sending a prompt.
-- Every prompt is sent in Task mode. Chat mode is not a valid dispatch target.
-
-If the requested label is not present in the selector, the call returns an error listing the options Gemini actually offers (DOM labels change over time). The extension reports the active model and Task state in its popup.
+Carbon is the only supported model for Task requests. `set_gemini_model` and every
+`ask_gemini_web` call select Carbon before doing any work. Passing another model is
+rejected before a prompt is sent. Every prompt is sent in Task mode, and Chat mode
+is not a valid dispatch target. The extension reports the active model and Task
+state in its popup.
 
 ### File transfer details
 

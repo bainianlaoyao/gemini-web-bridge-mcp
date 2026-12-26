@@ -105,7 +105,14 @@ async function handleRequest(message) {
     return await waitForGeminiReady(message.timeoutMs || 30_000, message.expected);
   }
   if (message.action === 'getMode') {
-    return { ok: true, ...detectGeminiMode(), taskMode: taskModeIsSelected(), busy: !!activeRequest };
+    return {
+      ok: true,
+      ...detectGeminiMode(),
+      taskMode: taskModeIsSelected(),
+      requiredModel: REQUIRED_TASK_MODEL_LABEL,
+      carbonSelected: isRequiredTaskModel(detectGeminiMode().model),
+      busy: !!activeRequest,
+    };
   }
   if (message.action === 'getConversationState') {
     return {
@@ -209,6 +216,8 @@ const MODEL_ALIASES = {
   neon: ['neon', 'deeper analysis', 'deeper', '4 neon'],
   carbon: ['carbon', 'code & complex work', 'code and complex work', 'code and complex', 'complex work', '4 carbon'],
 };
+const REQUIRED_TASK_MODEL = 'carbon';
+const REQUIRED_TASK_MODEL_LABEL = 'Carbon';
 
 function parseModelRequest(model) {
   const raw = String(model || '').trim();
@@ -240,6 +249,14 @@ function effectiveModelName(model) {
     if (names.some((name) => n.includes(name) || name.includes(n))) return key;
   }
   return n;
+}
+
+function modelKey(value) {
+  return effectiveModelName(parseModelRequest(value).name);
+}
+
+function isRequiredTaskModel(value) {
+  return modelKey(value) === REQUIRED_TASK_MODEL;
 }
 
 function getModelButton() {
@@ -447,22 +464,27 @@ async function waitForMode(target, level, timeoutMs = 4000) {
 
 async function setGeminiMode(model) {
   const parsed = parseModelRequest(model);
-  const target = parsed.name ? effectiveModelName(parsed.name) : '';
+  const requested = parsed.name ? effectiveModelName(parsed.name) : '';
   const before = detectGeminiMode();
 
   await selectTaskMode();
 
-  if (!target) {
-    return { ok: true, text: `Model unchanged (${before.model}). Task mode is selected.`, mode: before, before };
+  if (requested && requested !== REQUIRED_TASK_MODEL) {
+    return {
+      ok: false,
+      code: 'carbon_required',
+      text: `${REQUIRED_TASK_MODEL_LABEL} is required in Task mode. Requested "${model}" was rejected.`,
+      mode: { ...before, taskMode: true, requiredModel: REQUIRED_TASK_MODEL_LABEL },
+      before,
+    };
   }
 
-  const alreadyModel = !target
-    || effectiveModelName(parseModelRequest(before.model).name) === target
-    || normalizeModelName(before.model).includes(target);
+  const target = REQUIRED_TASK_MODEL;
+  const alreadyModel = isRequiredTaskModel(before.model);
   if (alreadyModel) {
-    const text = `Already ${before.model}. Task mode is selected.`;
+    const text = `${REQUIRED_TASK_MODEL_LABEL} is already selected. Task mode is selected.`;
     console.log(`[Gemini Bridge] Model unchanged: ${before.model}; Task mode selected`);
-    return { ok: true, text, mode: before, before };
+    return { ok: true, text, mode: { ...before, taskMode: true, requiredModel: REQUIRED_TASK_MODEL_LABEL }, before };
   }
 
   try {
@@ -471,15 +493,13 @@ async function setGeminiMode(model) {
 
     const verified = await waitForMode(target, null, 4000);
     const after = verified.mode;
-    const modelMatches = !target
-      || normalizeModelName(after.model).includes(target)
-      || effectiveModelName(parseModelRequest(after.model).name) === target;
+    const modelMatches = isRequiredTaskModel(after.model);
     const taskMode = taskModeIsSelected();
     const ok = modelMatches && taskMode;
-    const resolvedMode = { ...after, taskMode };
+    const resolvedMode = { ...after, taskMode, requiredModel: REQUIRED_TASK_MODEL_LABEL };
     const text = ok
       ? `Model set to ${resolvedMode.model}. Task mode is selected.`
-      : `Requested "${model || before.model}"; Gemini reports ${after.model} and Task mode is ${taskMode ? 'selected' : 'unavailable'}.`;
+      : `Gemini reports ${after.model} and Task mode is ${taskMode ? 'selected' : 'unavailable'}, but Carbon is required.`;
 
     console.log(`[Gemini Bridge] Model: ${before.model} -> ${resolvedMode.model}; Task mode=${taskMode}, ok=${ok}`);
     return { ok, text, mode: resolvedMode, before };
@@ -488,11 +508,32 @@ async function setGeminiMode(model) {
     return {
       ok: false,
       text: `Error setting mode: ${e.message}`,
-      mode: detectGeminiMode(),
+      mode: { ...detectGeminiMode(), taskMode: taskModeIsSelected(), requiredModel: REQUIRED_TASK_MODEL_LABEL },
       before,
     };
   }
 
+}
+
+async function ensureTaskAndCarbon(timeoutMs = 6000) {
+  await selectTaskMode(timeoutMs);
+  const current = detectGeminiMode();
+  if (!isRequiredTaskModel(current.model)) {
+    const result = await setGeminiMode(REQUIRED_TASK_MODEL_LABEL);
+    if (!result.ok) throw new Error(result.text || 'Carbon is required in Task mode.');
+  }
+  const mode = detectGeminiMode();
+  const taskMode = taskModeIsSelected();
+  if (!taskMode || !isRequiredTaskModel(mode.model)) {
+    throw new Error('Gemini must be in Task mode with Carbon selected. Nothing sent.');
+  }
+  return {
+    ok: true,
+    taskMode: true,
+    model: mode.model,
+    requiredModel: REQUIRED_TASK_MODEL_LABEL,
+    mode: { ...mode, taskMode: true, requiredModel: REQUIRED_TASK_MODEL_LABEL },
+  };
 }
 
 // ── Page readiness ─────────────────────────────────────────────
@@ -512,8 +553,13 @@ async function waitForGeminiReady(timeoutMs = 30_000, expected) {
     }
     if (input && pill) {
       try {
-        await selectTaskMode(2000);
-        return { ok: true, text: 'Gemini is ready in Task-only mode', version: GEMINI_BRIDGE_VERSION, taskMode: true };
+        const ensured = await ensureTaskAndCarbon(4000);
+        return {
+          ok: true,
+          text: 'Gemini is ready in Task mode with Carbon selected',
+          version: GEMINI_BRIDGE_VERSION,
+          ...ensured,
+        };
       } catch (error) {
         taskModeError = error;
       }
@@ -570,19 +616,19 @@ async function startNewChat() {
     const pill = getModelButton();
     const users = document.querySelectorAll('user-query').length;
     if (input && pill && users === 0) {
-      await selectTaskMode(4000);
-      return { ok: true, text: 'Started a new Gemini Task session.', mode: detectGeminiMode(), taskMode: true };
+      const ensured = await ensureTaskAndCarbon(4000);
+      return { ok: true, text: 'Started a new Gemini Task session with Carbon.', ...ensured };
     }
     // A fresh composer with the old turn gone is enough even if the SPA still
     // shows a skeleton response for a moment.
     if (input && pill && users < beforeUsers && location.pathname === '/app') {
-      await selectTaskMode(4000);
-      return { ok: true, text: 'Started a new Gemini Task session.', mode: detectGeminiMode(), taskMode: true };
+      const ensured = await ensureTaskAndCarbon(4000);
+      return { ok: true, text: 'Started a new Gemini Task session with Carbon.', ...ensured };
     }
   }
   if (findInput() && getModelButton()) {
-    await selectTaskMode(3000);
-    return { ok: true, text: 'Started a new Gemini Task session.', mode: detectGeminiMode(), taskMode: true };
+    const ensured = await ensureTaskAndCarbon(4000);
+    return { ok: true, text: 'Started a new Gemini Task session with Carbon.', ...ensured };
   }
   throw new Error('Fresh Gemini Task composer not ready. Nothing sent.');
 }
@@ -714,7 +760,7 @@ async function selectTaskMode(timeoutMs = 6000) {
   if (!state.task && !state.chatSelected && cachedTaskModeAvailable()) {
     return { ok: true, selected: true, persisted: true };
   }
-  if (!state.task) throw Error('Task-only mode control unavailable. Nothing sent.');
+  if (!state.task) throw Error('Task mode control unavailable. Carbon and Task are required. Nothing sent.');
   state.task.click();
   const confirmUntil = Date.now() + 4000;
   while (Date.now() < confirmUntil) {
@@ -724,11 +770,11 @@ async function selectTaskMode(timeoutMs = 6000) {
     }
     await sleep(150);
   }
-  throw Error('Gemini did not confirm Task-only mode. Nothing sent.');
+  throw Error('Gemini did not confirm Task mode. Carbon and Task are required. Nothing sent.');
 }
 
 async function doInject(request, prompt, files) {
-  await selectTaskMode();
+  await ensureTaskAndCarbon();
   const mode = detectGeminiMode();
   if (!mode.model || mode.model === 'unknown') {
     throw new Error(
@@ -758,6 +804,7 @@ async function doInject(request, prompt, files) {
     // Uploading can re-render the composer; never keep a stale element.
     inputEl = findInput();
     if (!inputEl) throw new Error('Gemini composer disappeared after attaching files.');
+    await ensureTaskAndCarbon(4000);
   }
 
   markProgress(request, 'composing');
@@ -793,7 +840,10 @@ async function doInject(request, prompt, files) {
   };
   markProgress(request, 'submitting');
   // Once clicked, the submission is ambiguous until the turn renders. Clicking again can duplicate it.
-  if (!taskModeIsSelected()) throw Error('Task mode is no longer selected. Nothing sent.');
+  const submissionMode = detectGeminiMode();
+  if (!taskModeIsSelected() || !isRequiredTaskModel(submissionMode.model)) {
+    throw Error('Task mode with Carbon is no longer selected. Nothing sent.');
+  }
   const account = currentAccount(request.expected);
   if (!account.ok) throw Error('Account changed before submission. Nothing sent. ' + JSON.stringify(account));
   if (request.bindingId) {
@@ -823,7 +873,12 @@ async function doInject(request, prompt, files) {
 
   return {
     text,
-    mode: { ...detectGeminiMode(), taskMode: true, taskModeAtSubmit: true },
+    mode: {
+      ...detectGeminiMode(),
+      taskMode: true,
+      requiredModel: REQUIRED_TASK_MODEL_LABEL,
+      taskModeAtSubmit: true,
+    },
     attachments,
     elapsedMs: Date.now() - request.started,
     tabUrl: location.href,

@@ -9,6 +9,7 @@ const agentInstance = globalThis.GEMINI_AGENT;
 const BRIDGE_URL = agentInstance?.url || 'ws://127.0.0.1:8085';
 const EXTENSION_VERSION = chrome.runtime.getManifest().version;
 const TARGET_ACCOUNT = agentInstance?.account || null;
+const REQUIRED_TASK_MODEL = 'Carbon';
 const CHAT_URL = TARGET_ACCOUNT
   ? 'https://gemini.google.com/app?authuser=' + encodeURIComponent(TARGET_ACCOUNT)
   : 'https://gemini.google.com/app';
@@ -330,8 +331,8 @@ async function ensureTaskOnly(tabId, timeoutMs = 10_000) {
     timeoutMs,
     'Gemini Task mode',
   ).catch(() => null);
-  if (!ready?.ok || ready.taskMode !== true) {
-    throw new Error(ready?.text || 'Gemini Task mode is unavailable. Nothing sent.');
+  if (!ready?.ok || ready.taskMode !== true || ready.requiredModel !== REQUIRED_TASK_MODEL) {
+    throw new Error(ready?.text || 'Gemini Task mode with Carbon is unavailable. Nothing sent.');
   }
   return ready;
 }
@@ -790,10 +791,9 @@ async function refreshSessionTab(sessionId, model, thinking, reloadPage) {
   }
 
   let modeResult = null;
-  if (model || thinking !== undefined) {
-    modeResult = await withTimeout(
-      sendToGeminiTab(tabId, { action: 'setMode', model, thinking }), MODE_TIMEOUT_MS, 'setMode');
-  }
+  modeResult = await withTimeout(
+    sendToGeminiTab(tabId, { action: 'setMode', model: REQUIRED_TASK_MODEL }),
+    MODE_TIMEOUT_MS, 'setMode');
 
   sessionTabs.set(sessionId, { tabId, lastSeen: Date.now() });
   persistSoon();
@@ -921,7 +921,7 @@ function connect() {
       try {
         const tabId = await ensureSessionTab(data.sessionId);
         const result = await runOnTab(tabId, () =>
-          sendToGeminiTab(tabId, { action: 'setMode', model: data.model, thinking: data.thinking }),
+          sendToGeminiTab(tabId, { action: 'setMode', model: REQUIRED_TASK_MODEL }),
         { timeoutMs: MODE_TIMEOUT_MS, kind: 'setMode' });
         if (result?.mode) currentMode = result.mode;
         safeSend({ requestId: data.requestId, ok: result?.ok !== false, ...result, text: result?.text || '' });
@@ -1062,7 +1062,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const tabId = await resolveTab(null);
         if (!tabId) throw new Error('No Gemini tab open.');
         const res = await runOnTab(tabId, () =>
-          sendToGeminiTab(tabId, { action: 'setMode', model: message.model, thinking: message.thinking }),
+          sendToGeminiTab(tabId, { action: 'setMode', model: REQUIRED_TASK_MODEL }),
         { timeoutMs: MODE_TIMEOUT_MS, kind: 'setMode' });
         if (res?.mode) currentMode = res.mode;
         sendResponse(res || { ok: false, text: 'No response from Gemini tab.' });

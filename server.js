@@ -52,6 +52,7 @@ const PROXY_URL = `ws://127.0.0.1:${BRIDGE_PORT}`;
 const ASK_TIMEOUT_MS = 720_000;
 const COMMAND_TIMEOUT_MS = 120_000;
 const REFRESH_TIMEOUT_MS = 180_000;
+const REQUIRED_TASK_MODEL = "Carbon";
 const DAEMON = process.env.GEMINI_BRIDGE_DAEMON === "1";
 const PROXY_ONLY = process.env.GEMINI_BRIDGE_PROXY_ONLY === "1";
 const MANAGE_LOCAL_OWNER = process.platform === "win32" && !DAEMON && !PROXY_ONLY;
@@ -134,6 +135,15 @@ function errorResult(text, code = 'transport_uncertain') {
 
 function taskOnlyCommandResult(result, action) {
   if (!result || result.isError || !Array.isArray(result.content)) return result;
+  if (action === 'set') {
+    return {
+      ...result,
+      content: [{
+        type: 'text',
+        text: `${REQUIRED_TASK_MODEL} is selected. Task mode is selected.`,
+      }, ...result.content.slice(1)],
+    };
+  }
   const firstText = result.content.find((block) => block?.type === 'text' && typeof block.text === 'string')?.text || '';
   if (action === 'refresh') {
     return {
@@ -150,6 +160,11 @@ function taskOnlyCommandResult(result, action) {
         : 'Model command completed. Task mode is selected.',
     }, ...result.content.slice(1)],
   };
+}
+
+function isCarbonModelRequest(value) {
+  const normalized = String(value || '').toLowerCase().replace(/[\s_]+/g, ' ').trim();
+  return !normalized || normalized.includes('carbon') || /code\s*(?:&|and)\s*complex work/.test(normalized);
 }
 
 // ── Session and request ids ────────────────────────────────────
@@ -603,7 +618,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             model: {
               type: "string",
-              description: "Optional model name from Gemini's selector (e.g. \"Hydrogen\", \"Neon\", \"Carbon\", \"Auto\"). Omit to keep the current model.",
+              description: "Compatibility field. Carbon is mandatory for every Task request. Omit this field or set it to Carbon.",
             },
           },
           required: ["prompt"],
@@ -612,13 +627,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "set_gemini_model",
         description:
-          "Change the Gemini model using Gemini's own model selector. Prompts always run in verified Task-only mode and keep the page's current reasoning setting.",
+          "Select Carbon in Gemini's own model selector. Carbon and Task mode are mandatory. Other models are rejected.",
         inputSchema: {
           type: "object",
           properties: {
             model: {
               type: "string",
-              description: "Model to select, e.g. \"Hydrogen\", \"Neon\", \"Carbon\", or \"Auto\".",
+              description: "Compatibility field. Use Carbon or omit it. Other models are rejected.",
             },
           },
         },
@@ -635,11 +650,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "refresh_gemini_chat",
         description:
-          "Recover a stuck or timed-out Gemini Task tab: cancel any in-flight prompt, reload the page, start a fresh Task session, and keep the current reasoning setting. Set reload_page to false to skip the reload. Returns only after recovery finishes.",
+          "Recover a stuck or timed-out Gemini Task tab, then force Carbon and Task mode. Set reload_page to false to skip the reload. Returns only after recovery finishes.",
         inputSchema: {
           type: "object",
           properties: {
-            model: { type: "string", description: "Model to restore after refresh. Omit to keep the current model." },
+            model: { type: "string", description: "Compatibility field. Use Carbon or omit it. Other models are rejected." },
             reload_page: {
               type: "boolean",
               description: "Reload the page itself. Defaults to true; set false for a faster new-chat-only refresh.",
@@ -687,9 +702,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const model = typeof request.params.arguments?.model === "string"
       ? request.params.arguments.model.trim() : "";
     const reloadPage = request.params.arguments?.reload_page !== false;
-    logToFile(`refresh_gemini_chat (model=${model || "(unchanged)"} taskOnly=true reload=${reloadPage})`);
+    if (!isCarbonModelRequest(model)) {
+      return errorResult(`Carbon is mandatory for Task mode. Requested model "${model}" was rejected.`, 'carbon_required');
+    }
+    logToFile(`refresh_gemini_chat (model=${REQUIRED_TASK_MODEL} taskOnly=true reload=${reloadPage})`);
     return taskOnlyCommandResult(await sendBridgeCommand("refreshChat", {
-      sessionId: SESSION_ID, model, reloadPage,
+      sessionId: SESSION_ID, model: REQUIRED_TASK_MODEL, reloadPage,
     }, REFRESH_TIMEOUT_MS), 'refresh');
   }
 
@@ -735,9 +753,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   if (request.params.name === "set_gemini_model") {
     const model = typeof request.params.arguments?.model === "string"
       ? request.params.arguments.model.trim() : "";
-    logToFile(`set_gemini_model: model=${model || "(unchanged)"} taskOnly=true`);
+    if (!isCarbonModelRequest(model)) {
+      return errorResult(`Carbon is mandatory for Task mode. Requested model "${model}" was rejected.`, 'carbon_required');
+    }
+    logToFile(`set_gemini_model: model=${REQUIRED_TASK_MODEL} taskOnly=true`);
     return taskOnlyCommandResult(
-      await sendBridgeCommand("setMode", { model, sessionId: SESSION_ID }, COMMAND_TIMEOUT_MS),
+      await sendBridgeCommand("setMode", { model: REQUIRED_TASK_MODEL, sessionId: SESSION_ID }, COMMAND_TIMEOUT_MS),
       'set',
     );
   }
@@ -762,12 +783,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     : undefined;
   const requestedModel = typeof request.params.arguments?.model === "string"
     ? request.params.arguments.model.trim() : "";
-  if (requestedModel) {
-    const modeResult = await sendBridgeCommand("setMode", {
-      model: requestedModel, sessionId: SESSION_ID,
-    }, COMMAND_TIMEOUT_MS);
-    if (modeResult?.isError) return modeResult;
+  if (!isCarbonModelRequest(requestedModel)) {
+    return errorResult(`Carbon is mandatory for Task mode. Requested model "${requestedModel}" was rejected.`, 'carbon_required');
   }
+  const modeResult = await sendBridgeCommand("setMode", {
+    model: REQUIRED_TASK_MODEL, sessionId: SESSION_ID,
+  }, COMMAND_TIMEOUT_MS);
+  if (modeResult?.isError) return modeResult;
 
   const requestedFiles = Array.isArray(request.params.arguments?.files)
     ? request.params.arguments.files
