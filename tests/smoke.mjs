@@ -78,8 +78,16 @@ if (!status) {
 log('STATUS', Date.now() - started, status.text);
 
 let t = Date.now();
-const set = await c.call('set_gemini_model', { model: 'Hydrogen', thinking_level: 'high' }, 150_000);
+const set = await c.call('set_gemini_model', { model: 'Carbon' }, 150_000);
 log('SETMODE', Date.now() - t, set.text, set.isError);
+const afterSet = await c.call('get_bridge_status', {}, 60_000);
+const afterSetStatus = JSON.parse(afterSet.text);
+if (afterSet.isError || afterSetStatus.mode?.taskMode !== true) {
+  log('TASK_MODE', 0, afterSet.text, true);
+  c.close();
+  process.exit(1);
+}
+log('TASK_MODE', Date.now() - t, 'taskMode=true', false);
 
 t = Date.now();
 const ask = await c.call('ask_gemini_web', { prompt: 'Reply with exactly: SMOKE_OK' }, 240_000);

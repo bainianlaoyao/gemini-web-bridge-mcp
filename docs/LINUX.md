@@ -88,7 +88,7 @@ git clone https://github.com/Zaltapar/gemini-web-bridge-mcp.git
 2. Enable **Developer mode**
 3. **Load unpacked** → select `gemini-web-bridge-mcp/chrome-extension`
 4. Open `https://gemini.google.com/app`
-5. Log in and choose **Pro** in the model selector
+5. Log in, choose the desired model, and select **Task**
 6. Keep the Gemini tab open
 
 ### 2. On the Linux server
@@ -161,7 +161,7 @@ Open a VNC viewer at `127.0.0.1:5900`.
 - Windows: use TigerVNC, RealVNC, or any VNC client
 - Linux: `vncviewer 127.0.0.1:5900`
 
-Log in with the Google account that has Gemini Pro. Close the Chrome window and press Enter in the terminal. The profile is saved at:
+Log in with the permitted Google account, choose the desired model, and select Task. Close the Chrome window and press Enter in the terminal. The profile is saved at:
 
 ```
 ~/.local/share/gemini-web-bridge/chrome-profile

@@ -1,6 +1,6 @@
 # Gemini Web Bridge MCP
 
-An MCP server that lets coding agents use **Gemini Pro through the Gemini web app** — no Gemini API key, no per-token billing, and no separate "API" account.
+An MCP server that lets coding agents use **Gemini through the Gemini web app** — no Gemini API key, no per-token billing, and no separate "API" account.
 
 It drives a real Chrome/Chromium session through a small extension. The agent calls one MCP tool, the extension types the prompt into Gemini, waits for the answer, and returns it. It also supports **file upload** and **downloading generated images/files**.
 
@@ -12,6 +12,7 @@ Based on [Walkoud/gemini-browser-mcp](https://github.com/Walkoud/gemini-browser-
 
 ## Contents
 
+- [Agent-first plain-text installation](#agent-first-plain-text-installation)
 - [Features](#features)
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
@@ -30,18 +31,26 @@ Based on [Walkoud/gemini-browser-mcp](https://github.com/Walkoud/gemini-browser-
 - [Development](#development)
 - [Attribution and license](#attribution-and-license)
 
+## Agent-first plain-text installation
+
+Start with [INSTALL.txt](INSTALL.txt) when an agent is installing or verifying
+the bridge. It is the release installation contract and covers repository setup,
+browser extension loading, MCP configuration, Task-only verification, optional
+remote relay checks, and recovery. The process uses normal package installation
+and browser UI actions, so a separate installer script is not required.
+
 ---
 
 ## Features
 
 - **No Gemini API key** — uses the same web session you use manually.
 - **Per-session chats** — every MCP server process (one per agent session) gets its own Gemini tab and chat, so concurrent sessions never share a conversation. Messages to one tab are serialized, and the tab is activated while its prompt runs.
-- **High thinking by default** — prompts select High thinking unless you explicitly ask for another level. The extension verifies the selected model/thinking in Gemini's own selector.
+- **Task mode** — the bridge selects Task and checks its state again immediately before sending. Prompts inherit the page's model and reasoning setting.
 - **File upload** — pass local file paths to the tool; text, code, PDF, images, documents, etc. are attached and the bridge waits for Gemini's upload chip before sending.
 - **Download generated files** — images and downloadable links from Gemini's response are saved to a local directory and returned as file paths.
 - **Multi-workspace safe** — one bridge owns port `8085`; other OpenCode workspaces automatically become proxies instead of fighting for the port.
 - **Loopback-only by default** — the WebSocket bridge binds `127.0.0.1` and rejects non-loopback clients unless explicitly allowed.
-- **Automatic recovery** — a failed submission is retried once after a page reload; a timed-out prompt reloads the tab and restores High thinking. `refresh_gemini_chat` does the same on demand.
+- **No duplicate submissions** — an uncertain click is reported once and the original Gemini tab stays open. Bound project turns have a read-only recovery path; `refresh_gemini_chat` starts a fresh Task session only when explicitly called.
 - **Linux server support** — run Chrome under Xvfb, or keep Chrome on your laptop and tunnel port `8085` to the server.
 - **OpenCode, Claude Code, and any MCP client** — the server is a standard stdio MCP server.
 
@@ -80,11 +89,10 @@ OpenCode can load the same MCP server for several workspaces. Only one process c
 
 ### Response timing
 
-- **High thinking (default):** up to 9 minutes for the answer; the first response turn must appear within 75 seconds.
-- **Other thinking levels:** up to 4.7 minutes for the answer.
+- The submitted question must appear within 15 seconds. The bridge keeps waiting while the page can still confirm the same turn, including during silent research.
 - The bridge waits for a 1.2-second stable answer, but only after it has seen this prompt's conversation turn generate or change from the previous answer. This prevents returning a stale answer from the previous turn.
-- A submission that is not accepted is retried once after a page reload. A prompt that hits the bridge timeout reloads the tab and restores High thinking.
-- Server-side request timeout: 12 minutes (content stops first at 9 minutes).
+- A submission with an uncertain outcome is reported once. Check the original chat before retrying. The bridge leaves the webpage open.
+- Progress heartbeats renew the server watchdog and the T3 adapter’s MCP request timeout.
 - Generated attachments are fetched in parallel, and timing logs (`[Gemini Bridge] ... +Nms`) are written to the page console. Prompt and response text are not logged.
 
 The stability window and timeouts are in `chrome-extension/content.js`.
@@ -121,8 +129,8 @@ npm install
 ### 3. Log in to Gemini
 
 1. Open `https://gemini.google.com/app`
-2. Log in with the account that has Gemini Pro
-3. Set the model to **Hydrogen** (or Neon/Carbon if your account offers them) and thinking to **High**. The bridge defaults to High for prompts.
+2. Log in with the permitted Google account that has Gemini access
+3. Choose the model you want to use on the page. Make sure your account has finished setting up Task mode.
 4. Keep the tab open
 
 ### 4. Configure OpenCode
@@ -199,7 +207,7 @@ Environment variables:
 | `GEMINI_BRIDGE_DAEMON` | unset | Set to `1` to run only the WebSocket owner (no stdio MCP transport). Used by `gemini-bridge-owner.service`. |
 | `GEMINI_BRIDGE_PROXY_ONLY` | unset | Set to `1` to never bind a port; the process only retries an existing owner. Use this on a laptop that reaches the owner through an SSH tunnel. |
 | `GEMINI_BRIDGE_LOG` | `server.log` | Log file path. Each line includes the process PID. |
-| `GEMINI_AUTO_RECOVER` | unset | Set to `0` to disable automatic tab reload after a prompt times out. |
+| `GEMINI_BRIDGE_ACCOUNT` | unset | Optional account pin for `windows-agent.mjs`. Set it before `node windows-agent.mjs install` to require that signed-in Gemini account. With no value, the managed browser accepts one visible account and rejects ambiguous account evidence. |
 
 Project-local config works the same way in any `opencode.json(c)` or `.opencode/opencode.json(c)` discovered by OpenCode.
 
@@ -215,7 +223,7 @@ If your Linux machine has a normal desktop session, Chrome runs natively. You do
 
 1. Install Google Chrome or Chromium.
 2. Load `chrome-extension/` at `chrome://extensions`.
-3. Open `https://gemini.google.com/app`, log in, and select Pro.
+3. Open `https://gemini.google.com/app`, log in, choose a model such as Carbon if it is available, and select Task.
 4. Install and configure the MCP as usual:
 
 ```bash
@@ -255,7 +263,7 @@ opencode mcp list
 #### On your laptop
 
 1. Load `chrome-extension/` as an unpacked extension in Chrome.
-2. Open `https://gemini.google.com/app`, log in, select Pro.
+2. Open `https://gemini.google.com/app`, log in, choose the model you want, and select Task.
 3. Create an SSH tunnel from your laptop to the server:
 
 ```bash
@@ -314,7 +322,7 @@ From your laptop, tunnel the VNC port:
 ssh -L 5900:127.0.0.1:5900 user@your-server.example.com
 ```
 
-Then open a VNC viewer at `127.0.0.1:5900` (macOS: Finder → Go → Connect to Server → `vnc://127.0.0.1:5900`). Log in with the Google account that has Gemini Pro. Close the Chrome window and press Enter in the terminal.
+Then open a VNC viewer at `127.0.0.1:5900` (macOS: Finder → Go → Connect to Server → `vnc://127.0.0.1:5900`). Log in with the permitted Google account, choose the desired model, and select Task. Close the Chrome window and press Enter in the terminal.
 
 The Chrome profile is stored at:
 
@@ -460,30 +468,28 @@ Starts a fresh Gemini chat for the calling session. The session keeps its own ta
 {}
 ```
 
-Reports extension connectivity and version, owner/proxy mode, this session id, its chat tab (and URL) once claimed, the number of open Gemini tabs, the active model/thinking level, and whether the tab is busy.
+Reports extension connectivity and version, owner/proxy mode, this session id, its Task tab (and URL) once claimed, the number of open Gemini tabs, the active model, Task state, and whether the tab is busy.
 
 ### `refresh_gemini_chat`
 
 ```json
-{ "model": "Hydrogen", "thinking_level": "high" }
+{ "model": "Carbon" }
 ```
 
-Recovers a stuck or timed-out Gemini tab: cancels any in-flight prompt, reloads the page by default, starts a new chat, and restores High thinking. Set `reload_page: false` for a faster new-chat-only refresh. It returns only after recovery finishes. A prompt that hits the bridge timeout triggers the same recovery automatically; set `GEMINI_AUTO_RECOVER=0` to disable that.
+Recovers a stuck or timed-out Gemini tab: cancels any in-flight prompt, reloads the page by default, starts a new Task session, and keeps the page's current reasoning setting. Set `reload_page: false` for a faster new-chat-only refresh. It returns only after recovery finishes. Invoke recovery explicitly after checking the original chat.
 
 ### `set_gemini_model`
 
 ```json
 {
-  "model": "Hydrogen",
-  "thinking_level": "high"
+  "model": "Carbon"
 }
 ```
 
-- `model` — optional. The label in Gemini's selector: `Hydrogen` / `Everyday help`, `Neon` / `Deeper analysis`, `Carbon` / `Code & complex work`, or `Auto`. A level suffix such as `Hydrogen High` is understood. Legacy `Pro` / `Flash` still map onto the current labels.
-- `thinking_level` — optional: `low`, `medium`, or `high`. **Defaults to `high`** when omitted. The bridge drives Gemini's own `Thinking level` submenu and verifies the result.
-- `thinking` — legacy boolean shorthand (`true` → high, `false` → low).
+- `model` — optional. The label in Gemini's selector: `Hydrogen` / `Everyday help`, `Neon` / `Deeper analysis`, `Carbon` / `Code & complex work`, or `Auto`. Legacy `Pro` / `Flash` still map onto the current labels.
+- Prompts run only in Gemini's verified Task mode. The bridge keeps the page's current reasoning setting and does not expose a reasoning-effort switch.
 
-Returns the model and thinking level Gemini reports after the change. Locked options (Neon, Carbon) are skipped.
+Returns the selected model Gemini reports after the change. If the Task control is missing or not selected, the call fails before sending a prompt.
 
 ### `ask_gemini_web`
 
@@ -492,17 +498,17 @@ Returns the model and thinking level Gemini reports after the change. Locked opt
   "prompt": "string",
   "files": ["/absolute/path/to/file1", "/absolute/path/to/file2"],
   "download_dir": "/absolute/path/to/downloads",
-  "model": "Hydrogen",
-  "thinking_level": "high"
+  "model": "Carbon"
 }
 ```
 
 - `prompt` — required. The text sent to Gemini.
 - `files` — optional. Local files to attach to the prompt.
 - `download_dir` — optional. Where returned attachments are saved. Defaults to the OS temp directory under `gemini-mcp-downloads`.
-- `model` / `thinking_level` — optional. Change the model/thinking mode before sending. **Thinking defaults to High** when omitted.
+- `model` — optional. Set it to request a model change before sending. Omitting it keeps the current page model. Reasoning settings stay unchanged.
+- Task mode is required. The bridge confirms the Task control immediately before submission and sends nothing when confirmation fails.
 - The prompt is sent in the session's tab; the tab is activated first because Gemini ignores Send in a background tab.
-- If the first submission is not accepted, the bridge reloads the tab once and retries the same prompt (including its files).
+- If the submission outcome is uncertain, the bridge does not click again. Check the original conversation before retrying. Bound project turns can use `recover_project_turn` to read the original result without resubmitting.
 
 Returns a text block. If Gemini returned attachments, the response includes a `[Saved attachments]` section with absolute local paths.
 
@@ -522,14 +528,13 @@ Use ask_gemini_web with files ["requirements.md", "schema.sql"] to create an imp
 
 ### Model selection
 
-The Gemini web UI remains the source of truth, but the bridge can now drive its selector:
+The Gemini web UI remains the source of truth, and the bridge drives only the model selector:
 
-- Call `set_gemini_model` to change the model and/or thinking level.
-- Or pass `model` / `thinking_level` to `ask_gemini_web` to switch before sending a prompt.
-- The extension also exposes a `setMode` runtime message, so a popup or automation script can do the same thing.
-- Thinking level is handled as a separate `Thinking level` submenu with `Low` / `Medium` / `High`. **High is always used unless you explicitly request another level.**
+- Call `set_gemini_model` to change the model.
+- Or pass `model` to `ask_gemini_web` to switch before sending a prompt.
+- Every prompt is sent in Task mode. Chat mode is not a valid dispatch target.
 
-If the requested label is not present in the selector, the call returns an error listing the options Gemini actually offers (DOM labels change over time). The extension reports the active model and thinking level in its popup and adjusts its timeout for high thinking.
+If the requested label is not present in the selector, the call returns an error listing the options Gemini actually offers (DOM labels change over time). The extension reports the active model and Task state in its popup.
 
 ### File transfer details
 
@@ -579,7 +584,7 @@ If the tab was open before the extension was reloaded, the background worker inj
 
 - Each MCP session is mapped to one Gemini tab and one chat.
 - The tab is activated while a prompt is sent. Gemini ignores Send in a hidden tab.
-- A submission that fails is retried once after a page reload.
+- An uncertain submission is never clicked a second time automatically. Check the original conversation before retrying, or use `recover_project_turn` for a bound project turn.
 - `sessionEnd` unmaps the tab; the extension keeps a small warm pool (maximum three bridge-created tabs) and closes idle extras on its five-minute cleanup alarm.
 - `refresh_gemini_chat` aborts any in-flight prompt and reloads the page by default.
 
@@ -619,7 +624,7 @@ This fork does **not** expose Google session cookies. The extension no longer re
 - **The active tab is used for sending.** Gemini ignores Send in a hidden tab, so the bridge activates the session's tab. Concurrent prompts from several sessions briefly switch tabs; each session keeps its own chat.
 - **File upload is UI-level.** Very large files or unusual MIME types may be rejected by Gemini.
 - **One Google account per browser profile.** Different accounts require a different Chrome profile and bridge instance.
-- **High thinking is slower.** Simple prompts may take 10–30 seconds because the bridge waits for a genuine generation/answer change rather than trusting stale text.
+- **Task work can be slower.** Simple prompts may take 10–30 seconds because the bridge waits for a genuine generation/answer change rather than trusting stale text.
 
 ---
 
@@ -718,6 +723,7 @@ Extension development:
 The tests spawn their own MCP server over stdio and exercise the real browser bridge. Chrome must be running, the extension loaded, and a Gemini tab available. If another process owns the bridge port, the test server becomes a proxy, which also exercises proxy routing.
 
 ```bash
+npm run test:unit       # selector, account, recovery, and owner-restart tests
 npm run test:smoke      # status, model, one prompt
 npm run test:seq        # text -> context -> file in one chat
 npm run test:e2e        # status, mode, text, context, file, refresh, new chat

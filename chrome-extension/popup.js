@@ -28,14 +28,13 @@ function renderMode(status) {
     return;
   }
 
-  const level = mode.thinkingLevel || (mode.extendedThinking ? 'high' : 'standard');
-  const thinkingLabel = level.charAt(0).toUpperCase() + level.slice(1);
-  const thinkingClass = level === 'high' ? 'extended' : 'off';
+  const taskLabel = mode.taskMode === true ? 'Task' : 'Task unavailable';
+  const taskClass = mode.taskMode === true ? 'selected' : 'missing';
 
   el.innerHTML = `
     <div class="mode-display">
       <span class="mode-model">${mode.model}</span>
-      <span class="mode-thinking ${thinkingClass}">${thinkingLabel}</span>
+      <span class="mode-task ${taskClass}">${taskLabel}</span>
     </div>
   `;
 }

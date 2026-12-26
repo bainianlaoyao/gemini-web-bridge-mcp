@@ -30,6 +30,8 @@ const GEMINI_BRIDGE_VERSION = chrome.runtime.getManifest().version;
 let activeRequest = null;
 let lastRequest = null;
 const seenRequestIds = new Set();
+let taskModeConfirmed = false;
+let taskModePage = '';
 
 const SUBMISSION_TIMEOUT_MS = 15_000;
 const PROJECT_SUBMISSION_TIMEOUT_MS = 90_000;
@@ -54,13 +56,23 @@ function currentAccount(expected) {
       emails.add(email.toLowerCase());
     }
   }
+  const expectedAccount = expected?.toLowerCase();
   const reason = !emails.size ? 'account_missing' : emails.size > 1 ? 'account_ambiguous'
-    : emails.has(expected?.toLowerCase()) ? 'verified' : 'account_mismatch';
+    : !expectedAccount || emails.has(expectedAccount) ? 'verified' : 'account_mismatch';
   return { ok: reason === 'verified', reason, emails: [...emails], url: location.href.split(/[?#]/)[0] };
 }
 
 function matchesCurrentAccount(expected) {
   return currentAccount(expected).ok;
+}
+
+function signInControl() {
+  return [...document.querySelectorAll(
+    'a[href^="https://accounts.google.com/ServiceLogin"],a[href^="https://accounts.google.com/signin"],' +
+    'a[href="/signin"],a[href="https://gemini.google.com/signin"],.mavatar-sign-in-button button,' +
+    'a[data-test-id="sidenav-error-action-link"]'
+  )].find(el => el.getClientRects().length && !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
+    /^(登录|登入|sign in)$/i.test((el.getAttribute('aria-label') || el.innerText || '').trim()));
 }
 
 async function replyToServer(payload) {
@@ -74,15 +86,26 @@ async function replyToServer(payload) {
 async function handleRequest(message) {
   if (message.action === 'requestStatus') return promptStatus(message.requestId);
   if (message.action === 'readSavedTurn') return readSavedTurn(message);
-  if (message.action === 'checkAccount') return currentAccount(message.expected);
+  if (message.action === 'checkAccount') {
+    const account = currentAccount(message.expected);
+    if (message.trySignIn && account.reason === 'account_missing') {
+      const control = signInControl();
+      if (control) {
+        // Acknowledge the click request before navigation unloads the message port.
+        setTimeout(() => control.click(), 0);
+        return { ...account, signInStarted: true };
+      }
+    }
+    return account;
+  }
   if (message.action === 'ping') {
     return { ok: true, version: GEMINI_BRIDGE_VERSION, busy: !!activeRequest };
   }
   if (message.action === 'waitForGeminiReady') {
-    return await waitForGeminiReady(message.timeoutMs || 30_000);
+    return await waitForGeminiReady(message.timeoutMs || 30_000, message.expected);
   }
   if (message.action === 'getMode') {
-    return { ok: true, ...detectGeminiMode(), busy: !!activeRequest };
+    return { ok: true, ...detectGeminiMode(), taskMode: taskModeIsSelected(), busy: !!activeRequest };
   }
   if (message.action === 'getConversationState') {
     return {
@@ -96,7 +119,7 @@ async function handleRequest(message) {
     return await startNewChat();
   }
   if (message.action === 'setMode') {
-    return await setGeminiMode(message.model, message.thinking);
+    return await setGeminiMode(message.model);
   }
   if (message.action === 'cancel') {
     if (activeRequest && (!message.requestId || activeRequest.requestId === message.requestId)) {
@@ -111,11 +134,29 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function taskModePageKey() {
+  return location.href.split(/[?#]/)[0];
+}
+
+function clearTaskModeConfirmation() {
+  taskModeConfirmed = false;
+  taskModePage = '';
+}
+
+function rememberTaskMode() {
+  taskModeConfirmed = true;
+  taskModePage = taskModePageKey();
+}
+
+function cachedTaskModeAvailable() {
+  return taskModeConfirmed && (!taskModePage || taskModePage === taskModePageKey());
+}
+
 function detectThinkingLevel(text) {
   const s = String(text || '').toLowerCase();
-  if (/\bhigh\b|extra thorough|extended/.test(s)) return 'high';
-  if (/\bmedium\b|balanced/.test(s)) return 'medium';
-  if (/\blow\b|fast and efficient/.test(s)) return 'low';
+  if (/\bhigh\b|extra thorough|extended|深入|深度/.test(s)) return 'high';
+  if (/\bmedium\b|balanced|平衡/.test(s)) return 'medium';
+  if (/\blow\b|fast and efficient|快速/.test(s)) return 'low';
   return null;
 }
 
@@ -245,6 +286,18 @@ function modelMenuOpen() {
     menu.matches('gem-menu, [role="menu"], [role="listbox"], md-menu, mat-menu'));
 }
 
+function isModeMenuItem(el) {
+  if (!el || !isVisible(el)) return false;
+  const text = optionText(el);
+  if (isThinkingTrigger(el)) return true;
+  if (Object.values(MODEL_ALIASES).flat().some((name) =>
+    text === name || text.includes(name)
+  )) return true;
+  // Keep upload/file menus out.  A label such as “代码文件” is unrelated to
+  // Gemini's Carbon model and must not make an arbitrary menu look usable.
+  return /thinking level|low\b|medium\b|high\b|快速(?:思考)?|平衡(?:思考)?|深入(?:思考)?|代码[与和]复杂工作|复杂工作/.test(text);
+}
+
 function optionText(el) {
   return normalizeModelName([el.innerText, el.getAttribute('aria-label'), el.textContent].join(' '));
 }
@@ -259,7 +312,7 @@ function isLocked(el) {
 
 function isThinkingTrigger(el) {
   const text = (el?.innerText || el?.textContent || '').trim();
-  return /^thinking level\b/i.test(text) && text.length < 40;
+  return /^(?:thinking level\b|思考等级|思考级别)/i.test(text) && text.length < 40;
 }
 
 function findModelOption(options, target) {
@@ -280,13 +333,27 @@ function findModelOption(options, target) {
 }
 
 function findThinkingLevelOption(options, level) {
-  const re = new RegExp(`^${level}\\b`, 'i');
-  return options.find((el) => !isLocked(el) && !isThinkingTrigger(el) && re.test(optionText(el))) || null;
+  const patterns = {
+    low: [/^low\b/i, /^快速(?:思考)?/i, /^低(?:级|档)?/i],
+    medium: [/^medium\b/i, /^平衡(?:思考)?/i, /^中(?:级|档)?/i],
+    high: [/^high\b/i, /^深入(?:思考)?/i, /^高(?:级|档)?/i],
+  }[level] || [new RegExp(`^${level}\\b`, 'i')];
+  return options.find((el) => !isLocked(el) && !isThinkingTrigger(el)
+    && patterns.some((pattern) => pattern.test(optionText(el)))) || null;
+}
+
+function thinkingSelectionResult(level, element) {
+  return {
+    level,
+    text: optionText(element),
+    confirmed: element.getAttribute('aria-checked') === 'true'
+      || element.getAttribute('aria-selected') === 'true',
+  };
 }
 
 async function openModelPicker() {
   let options = menuItems();
-  if (options.length > 0 && modelMenuOpen()) return options;
+  if (options.some(isModeMenuItem) && modelMenuOpen()) return options;
 
   const button = getModelButton();
   if (!button) {
@@ -299,7 +366,9 @@ async function openModelPicker() {
     for (let i = 0; i < 25; i++) {
       await sleep(80);
       options = menuItems();
-      if (options.length > 0) return options;
+      // Gemini keeps unrelated composer menus in the DOM.  Do not accept
+      // those as the mode picker just because they contain menu items.
+      if (options.some(isModeMenuItem)) return options;
     }
   }
   throw new Error('Model menu did not open. Visible candidates: '
@@ -330,7 +399,7 @@ async function selectThinkingLevel(level) {
     if (direct) {
       if (direct.getAttribute('aria-checked') !== 'true') direct.click();
       await sleep(350);
-      return;
+       return thinkingSelectionResult(level, direct);
     }
     throw new Error(`Thinking level "${level}" not found. Available options: `
       + JSON.stringify(options.map(optionText)).slice(0, 1400));
@@ -354,6 +423,7 @@ async function selectThinkingLevel(level) {
     chosen.click();
     await sleep(350);
   }
+  return thinkingSelectionResult(level, chosen);
 }
 
 async function waitForMode(target, level, timeoutMs = 4000) {
@@ -370,33 +440,44 @@ async function waitForMode(target, level, timeoutMs = 4000) {
   return { mode, ok: false };
 }
 
-async function setGeminiMode(model, thinking) {
+async function setGeminiMode(model) {
   const parsed = parseModelRequest(model);
   const target = parsed.name ? effectiveModelName(parsed.name) : '';
-  const level = parsed.level || (thinking === undefined ? null : normalizeThinking(thinking));
   const before = detectGeminiMode();
 
-  if (!target && !level) {
-    return { ok: true, text: `Model unchanged (${before.model}, thinking ${before.thinkingLevel || 'unknown'}).`, mode: before, before };
+  await selectTaskMode();
+
+  if (!target) {
+    return { ok: true, text: `Model unchanged (${before.model}). Task mode is selected.`, mode: before, before };
   }
 
   const alreadyModel = !target
     || effectiveModelName(parseModelRequest(before.model).name) === target
     || normalizeModelName(before.model).includes(target);
-  if (alreadyModel && (!level || before.thinkingLevel === level)) {
-    const text = `Already ${before.model} with thinking level ${before.thinkingLevel || level}.`;
-    console.log(`[Gemini Bridge] Mode unchanged: ${before.model}/${before.thinkingLevel}`);
+  if (alreadyModel) {
+    const text = `Already ${before.model}. Task mode is selected.`;
+    console.log(`[Gemini Bridge] Model unchanged: ${before.model}; Task mode selected`);
     return { ok: true, text, mode: before, before };
   }
 
   try {
-    if (target && !alreadyModel) {
-      await selectModelOption(target);
-      await sleep(250);
-    }
-    if (level && before.thinkingLevel !== level) {
-      await selectThinkingLevel(level);
-    }
+    await selectModelOption(target);
+    await sleep(250);
+
+    const verified = await waitForMode(target, null, 4000);
+    const after = verified.mode;
+    const modelMatches = !target
+      || normalizeModelName(after.model).includes(target)
+      || effectiveModelName(parseModelRequest(after.model).name) === target;
+    const taskMode = taskModeIsSelected();
+    const ok = modelMatches && taskMode;
+    const resolvedMode = { ...after, taskMode };
+    const text = ok
+      ? `Model set to ${resolvedMode.model}. Task mode is selected.`
+      : `Requested "${model || before.model}"; Gemini reports ${after.model} and Task mode is ${taskMode ? 'selected' : 'unavailable'}.`;
+
+    console.log(`[Gemini Bridge] Model: ${before.model} -> ${resolvedMode.model}; Task mode=${taskMode}, ok=${ok}`);
+    return { ok, text, mode: resolvedMode, before };
   } catch (e) {
     console.error('[Gemini Bridge] Mode selection failed:', e.message);
     return {
@@ -407,25 +488,13 @@ async function setGeminiMode(model, thinking) {
     };
   }
 
-  const verified = await waitForMode(target, level, 4000);
-  const after = verified.mode;
-  const modelMatches = !target
-    || normalizeModelName(after.model).includes(target)
-    || effectiveModelName(parseModelRequest(after.model).name) === target;
-  const thinkingMatches = !level || after.thinkingLevel === level;
-  const ok = modelMatches && thinkingMatches;
-  const text = ok
-    ? `Model set to ${after.model} with thinking level ${after.thinkingLevel || level}.`
-    : `Requested "${model || before.model}" at thinking level ${level || before.thinkingLevel}; Gemini reports ${after.model} with thinking level ${after.thinkingLevel || 'unknown'}.`;
-
-  console.log(`[Gemini Bridge] Mode: ${before.model}/${before.thinkingLevel} -> ${after.model}/${after.thinkingLevel}, ok=${ok}`);
-  return { ok, text, mode: after, before };
 }
 
 // ── Page readiness ─────────────────────────────────────────────
 
-async function waitForGeminiReady(timeoutMs = 30_000) {
+async function waitForGeminiReady(timeoutMs = 30_000, expected) {
   const started = Date.now();
+  let taskModeError = null;
   while (Date.now() - started < timeoutMs) {
     const input = findInput();
     const pill = getModelButton();
@@ -433,13 +502,24 @@ async function waitForGeminiReady(timeoutMs = 30_000) {
       const regionalNotice = (document.body.innerText || '').match(/Gemini 目前不支持你所在的地区。?|Gemini (?:isn't|isn’t|is not) (?:currently )?(?:supported|available) in your (?:country|region|location)/i);
       if (regionalNotice) return {ok:false,code:'service_unavailable',text:regionalNotice[0]};
     }
+    if (signInControl() && currentAccount(expected).reason === 'account_missing') {
+      return {ok:false, code:'login_required', text:'Gemini is signed out.'};
+    }
     if (input && pill) {
-      return { ok: true, text: 'Gemini is ready', version: GEMINI_BRIDGE_VERSION };
+      try {
+        await selectTaskMode(2000);
+        return { ok: true, text: 'Gemini is ready in Task-only mode', version: GEMINI_BRIDGE_VERSION, taskMode: true };
+      } catch (error) {
+        taskModeError = error;
+      }
     }
     await sleep(250);
   }
   const unavailable = (document.body.innerText || '').match(/Gemini (?:isn.t|is not) (?:currently )?available in your (?:country|region)|(?:你|您)(?:所在)?的(?:国家|地区).{0,20}(?:无法使用|尚未推出|不支持)|目前(?:无法|尚未能)在.{0,20}(?:国家|地区)使用/i);
   if (unavailable) return {ok:false,code:'service_unavailable',text:unavailable[0]};
+  if (taskModeError && findInput() && getModelButton()) {
+    return {ok:false,code:'task_mode_unready',text:taskModeError.message};
+  }
   return {
     ok: false,
     code: document.querySelector('a[href*="accounts.google.com/ServiceLogin"],a[href*="accounts.google.com/signin"]') ? 'login_required' : 'page_unready',
@@ -469,6 +549,7 @@ function findNewChatButton() {
 }
 
 async function startNewChat() {
+  clearTaskModeConfirmation();
   const beforeUsers = document.querySelectorAll('user-query').length;
   const button = findNewChatButton();
   if (!button) {
@@ -484,15 +565,21 @@ async function startNewChat() {
     const pill = getModelButton();
     const users = document.querySelectorAll('user-query').length;
     if (input && pill && users === 0) {
-      return { ok: true, text: 'Started a new Gemini chat for this session.', mode: detectGeminiMode() };
+      await selectTaskMode(4000);
+      return { ok: true, text: 'Started a new Gemini Task session.', mode: detectGeminiMode(), taskMode: true };
     }
     // A fresh composer with the old turn gone is enough even if the SPA still
     // shows a skeleton response for a moment.
     if (input && pill && users < beforeUsers && location.pathname === '/app') {
-      return { ok: true, text: 'Started a new Gemini chat for this session.', mode: detectGeminiMode() };
+      await selectTaskMode(4000);
+      return { ok: true, text: 'Started a new Gemini Task session.', mode: detectGeminiMode(), taskMode: true };
     }
   }
-  return { ok: true, text: 'Clicked New chat; waiting for a fresh composer.', mode: detectGeminiMode() };
+  if (findInput() && getModelButton()) {
+    await selectTaskMode(3000);
+    return { ok: true, text: 'Started a new Gemini Task session.', mode: detectGeminiMode(), taskMode: true };
+  }
+  throw new Error('Fresh Gemini Task composer not ready. Nothing sent.');
 }
 
 // ── Prompt execution ───────────────────────────────────────────
@@ -559,25 +646,80 @@ function countUserQueries() {
 }
 
 function taskModeControls() {
-  const buttons = [...document.querySelectorAll('button[aria-pressed]')].filter(isVisible);
-  const label = el => (el.innerText || el.getAttribute('aria-label') || '').trim();
-  const task = buttons.find(el => /^(任务|Task)$/i.test(label(el)));
-  const chat = buttons.find(el => /^(对话|Chat)$/i.test(label(el)));
-  return { task, selected: !!(task && chat && task.getAttribute('aria-pressed') === 'true' &&
-    chat.getAttribute('aria-pressed') === 'false') };
+  const controls = [];
+  const seen = new Set();
+  const collect = (selector) => {
+    for (const el of deepQueryAll(selector)) {
+      if (!seen.has(el) && isVisible(el)) {
+        seen.add(el);
+        controls.push(el);
+      }
+    }
+  };
+  // Keep explicit state selectors alongside the broad scan. Gemini has used
+  // both aria-pressed buttons and role=tab/menuitemradio controls over time.
+  // The explicit queries also cross shadow roots through deepQueryAll.
+  collect('button[aria-pressed]');
+  collect('[role="tab"][aria-selected]');
+  collect('[role="menuitemradio"][aria-checked]');
+  collect('button, [role="button"], [role="tab"], [role="menuitemradio"]');
+  const label = el => [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title')]
+    .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  const task = controls.find(el => {
+    const text = label(el);
+    const attrs = [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-test-id')]
+      .filter(Boolean).join(' ');
+    return /^(?:任务|Task)(?:\s*(?:模式|mode))?(?:\s*[-–—(].*)?$/i.test(text)
+      || /(?:任务模式|Task mode)/i.test(text)
+      || /(?:^|[-_])task(?:[-_]|$)/i.test(attrs);
+  });
+  const chat = controls.find(el => {
+    const text = label(el);
+    return /^(?:对话|Chat)(?:\s*(?:模式|mode))?(?:\s*[-–—(].*)?$/i.test(text)
+      || /(?:对话模式|Chat mode)/i.test(text);
+  });
+  const selected = el => {
+    if (!el) return false;
+    const values = ['aria-pressed', 'aria-selected', 'aria-checked', 'data-state', 'data-selected']
+      .map(name => el.getAttribute(name)?.toLowerCase());
+    return values.some(value => ['true', 'on', 'selected', 'checked', 'active'].includes(value));
+  };
+  return { task, chat, selected: selected(task), chatSelected: selected(chat) };
 }
 
-async function selectTaskMode() {
+function taskModeIsSelected() {
   const state = taskModeControls();
-  if (state.selected) return;
-  if (!state.task) throw Error('Task mode control unavailable. Nothing sent.');
+  return state.selected || (!state.task && !state.chatSelected && cachedTaskModeAvailable());
+}
+
+async function selectTaskMode(timeoutMs = 6000) {
+  const until = Date.now() + timeoutMs;
+  let state = taskModeControls();
+  while (!state.task && Date.now() < until) {
+    await sleep(150);
+    state = taskModeControls();
+  }
+  if (state.selected) {
+    rememberTaskMode();
+    return { ok: true, selected: true };
+  }
+  // Gemini can temporarily remove the Chat/Task toggle while a Task turn is
+  // rendering. The last verified Task selection remains valid for this same
+  // conversation. A visible Chat selection still blocks dispatch.
+  if (!state.task && !state.chatSelected && cachedTaskModeAvailable()) {
+    return { ok: true, selected: true, persisted: true };
+  }
+  if (!state.task) throw Error('Task-only mode control unavailable. Nothing sent.');
   state.task.click();
-  const until = Date.now() + 4000;
-  while (Date.now() < until) {
-    if (taskModeControls().selected) return;
+  const confirmUntil = Date.now() + 4000;
+  while (Date.now() < confirmUntil) {
+    if (taskModeControls().selected) {
+      rememberTaskMode();
+      return { ok: true, selected: true };
+    }
     await sleep(150);
   }
-  throw Error('Gemini did not confirm Task mode. Check Task setup on the webpage. Nothing sent.');
+  throw Error('Gemini did not confirm Task-only mode. Nothing sent.');
 }
 
 async function doInject(request, prompt, files) {
@@ -646,7 +788,7 @@ async function doInject(request, prompt, files) {
   };
   markProgress(request, 'submitting');
   // Once clicked, the submission is ambiguous until the turn renders. Clicking again can duplicate it.
-  if (!taskModeControls().selected) throw Error('Task mode is no longer selected. Nothing sent.');
+  if (!taskModeIsSelected()) throw Error('Task mode is no longer selected. Nothing sent.');
   const account = currentAccount(request.expected);
   if (!account.ok) throw Error('Account changed before submission. Nothing sent. ' + JSON.stringify(account));
   if (request.bindingId) {
@@ -676,7 +818,7 @@ async function doInject(request, prompt, files) {
 
   return {
     text,
-    mode: { ...detectGeminiMode(), taskModeAtSubmit: true },
+    mode: { ...detectGeminiMode(), taskMode: true, taskModeAtSubmit: true },
     attachments,
     elapsedMs: Date.now() - request.started,
     tabUrl: location.href,

@@ -132,6 +132,26 @@ function errorResult(text, code = 'transport_uncertain') {
   return { content: [{ type: "text", text }], isError: true, _meta:{code} };
 }
 
+function taskOnlyCommandResult(result, action) {
+  if (!result || result.isError || !Array.isArray(result.content)) return result;
+  const firstText = result.content.find((block) => block?.type === 'text' && typeof block.text === 'string')?.text || '';
+  if (action === 'refresh') {
+    return {
+      ...result,
+      content: [{ type: 'text', text: 'Fresh Task session ready.' }, ...result.content.slice(1)],
+    };
+  }
+  const model = firstText.match(/(?:Already|Model set to)\s+(.+?)(?:\s+with thinking level|\.)/i)?.[1]?.trim();
+  return {
+    ...result,
+    content: [{
+      type: 'text',
+      text: model ? `${firstText.startsWith('Already') ? 'Model already set to' : 'Model set to'} ${model}. Task mode is selected.`
+        : 'Model command completed. Task mode is selected.',
+    }, ...result.content.slice(1)],
+  };
+}
+
 // ── Session and request ids ────────────────────────────────────
 
 logToFile("Server process starting...");
@@ -547,7 +567,7 @@ setInterval(() => {
 // ── MCP server ─────────────────────────────────────────────────
 
 const server = new Server(
-  { name: "gemini-web-bridge", version: "1.4.0" },
+  { name: "gemini-web-bridge", version: "1.5.24" },
   { capabilities: { tools: {} } }
 );
 
@@ -585,15 +605,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "Optional model name from Gemini's selector (e.g. \"Hydrogen\", \"Neon\", \"Carbon\", \"Auto\"). Omit to keep the current model.",
             },
-            thinking: {
-              type: "boolean",
-              description: "Legacy shorthand: true means high, false means low. Omit to keep the page setting.",
-            },
-            thinking_level: {
-              type: "string",
-              enum: ["low", "medium", "high"],
-              description: "Optional thinking level before the prompt. Omit to keep the page setting.",
-            },
           },
           required: ["prompt"],
         },
@@ -601,22 +612,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "set_gemini_model",
         description:
-          "Change the model and/or thinking level using Gemini's own model selector. Affects subsequent prompts from this bridge. High is the default thinking level.",
+          "Change the Gemini model using Gemini's own model selector. Prompts always run in verified Task-only mode and keep the page's current reasoning setting.",
         inputSchema: {
           type: "object",
           properties: {
             model: {
               type: "string",
               description: "Model to select, e.g. \"Hydrogen\", \"Neon\", \"Carbon\", or \"Auto\".",
-            },
-            thinking: {
-              type: "boolean",
-              description: "Legacy shorthand: true means high, false means low. Omit to keep the current level.",
-            },
-            thinking_level: {
-              type: "string",
-              enum: ["low", "medium", "high"],
-              description: "Thinking level in Gemini's selector.",
             },
           },
         },
@@ -633,15 +635,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "refresh_gemini_chat",
         description:
-          "Recover a stuck or timed-out Gemini tab: cancel any in-flight prompt, reload the page, start a new chat, and restore High thinking. Set reload_page to false to skip the reload. Returns only after recovery finishes.",
+          "Recover a stuck or timed-out Gemini Task tab: cancel any in-flight prompt, reload the page, start a fresh Task session, and keep the current reasoning setting. Set reload_page to false to skip the reload. Returns only after recovery finishes.",
         inputSchema: {
           type: "object",
           properties: {
             model: { type: "string", description: "Model to restore after refresh. Omit to keep the current model." },
-            thinking_level: {
-              type: "string", enum: ["low", "medium", "high"],
-              description: "Thinking level to restore. Defaults to high.",
-            },
             reload_page: {
               type: "boolean",
               description: "Reload the page itself. Defaults to true; set false for a faster new-chat-only refresh.",
@@ -652,7 +650,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "get_bridge_status",
         description:
-          "Report bridge health: extension connection, owner/proxy mode, this session id, its Gemini chat tab, active model, thinking level, and whether the tab is busy.",
+          "Report bridge health: extension connection, owner/proxy mode, this session id, its Gemini Task tab, active model, Task state, and whether the tab is busy.",
         inputSchema: {
           type: "object",
           properties: {},
@@ -688,14 +686,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   if (request.params.name === "refresh_gemini_chat") {
     const model = typeof request.params.arguments?.model === "string"
       ? request.params.arguments.model.trim() : "";
-    const thinking = request.params.arguments?.thinking_level
-      ?? (typeof request.params.arguments?.thinking === "boolean"
-        ? request.params.arguments.thinking : "high");
     const reloadPage = request.params.arguments?.reload_page !== false;
-    logToFile(`refresh_gemini_chat (model=${model || "(unchanged)"} thinking=${thinking} reload=${reloadPage})`);
-    return await sendBridgeCommand("refreshChat", {
-      sessionId: SESSION_ID, model, thinking, reloadPage,
-    }, REFRESH_TIMEOUT_MS);
+    logToFile(`refresh_gemini_chat (model=${model || "(unchanged)"} taskOnly=true reload=${reloadPage})`);
+    return taskOnlyCommandResult(await sendBridgeCommand("refreshChat", {
+      sessionId: SESSION_ID, model, reloadPage,
+    }, REFRESH_TIMEOUT_MS), 'refresh');
   }
 
   if (request.params.name === "new_gemini_chat") {
@@ -708,13 +703,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const text = result?.content?.[0]?.text || "";
     try {
       const info = JSON.parse(text);
+      const publicInfo = { ...info };
+      for (const key of ['activeMode', 'mode']) {
+        if (!publicInfo[key] || typeof publicInfo[key] !== 'object') continue;
+        publicInfo[key] = { ...publicInfo[key] };
+        delete publicInfo[key].thinkingLevel;
+        delete publicInfo[key].extendedThinking;
+      }
       return {
         content: [{
           type: "text",
           text: JSON.stringify({
             sessionId: SESSION_ID,
             bridgeMode: proxyMode ? "proxy" : "owner",
-            ...info,
+            ...publicInfo,
           }, null, 2),
         }],
         ...(result.isError ? { isError: true, _meta:result._meta } : {}),
@@ -733,11 +735,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   if (request.params.name === "set_gemini_model") {
     const model = typeof request.params.arguments?.model === "string"
       ? request.params.arguments.model.trim() : "";
-    const thinking = request.params.arguments?.thinking_level
-      ?? (typeof request.params.arguments?.thinking === "boolean"
-        ? request.params.arguments.thinking : "high");
-    logToFile(`set_gemini_model: model=${model || "(unchanged)"} thinking=${thinking ?? "(unchanged)"}`);
-    return await sendBridgeCommand("setMode", { model, thinking, sessionId: SESSION_ID }, COMMAND_TIMEOUT_MS);
+    logToFile(`set_gemini_model: model=${model || "(unchanged)"} taskOnly=true`);
+    return taskOnlyCommandResult(
+      await sendBridgeCommand("setMode", { model, sessionId: SESSION_ID }, COMMAND_TIMEOUT_MS),
+      'set',
+    );
   }
 
   if (request.params.name !== "ask_gemini_web") {
@@ -760,13 +762,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     : undefined;
   const requestedModel = typeof request.params.arguments?.model === "string"
     ? request.params.arguments.model.trim() : "";
-  const explicitThinking = request.params.arguments?.thinking_level
-    ?? (typeof request.params.arguments?.thinking === "boolean"
-      ? request.params.arguments.thinking : undefined);
-  const explicitMode = !!requestedModel || explicitThinking !== undefined;
-  if (explicitMode) {
+  if (requestedModel) {
     const modeResult = await sendBridgeCommand("setMode", {
-      model: requestedModel, thinking: explicitThinking, sessionId: SESSION_ID,
+      model: requestedModel, sessionId: SESSION_ID,
     }, COMMAND_TIMEOUT_MS);
     if (modeResult?.isError) return modeResult;
   }

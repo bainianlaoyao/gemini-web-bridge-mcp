@@ -19,9 +19,16 @@ const FULL = process.argv.includes('--full');
 class McpClient {
   constructor(name) {
     this.name = name;
+    const bridgeEnv = { ...process.env };
+    // On Windows, omitting GEMINI_BRIDGE_PORT lets server.js select the
+    // dedicated managed agent endpoint. Keep the portable 8085 fallback for
+    // platforms without that agent.
+    if (!bridgeEnv.GEMINI_BRIDGE_PORT && process.platform !== 'win32') {
+      bridgeEnv.GEMINI_BRIDGE_PORT = '8085';
+    }
     this.child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
       cwd: ROOT,
-      env: { ...process.env, GEMINI_BRIDGE_PORT: process.env.GEMINI_BRIDGE_PORT || '8085' },
+      env: bridgeEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.nextId = 1;
@@ -150,13 +157,17 @@ async function main() {
     const status = parseStatus(res.text);
     assert(status.extensionConnected === true, 'extension is not connected');
     assert(status.geminiTabCount >= 1, 'no Gemini tabs');
-    return `tab ${status.sessionTabId || status.focusedTabId}, ${status.bridgeMode}, ${status.mode?.model || '?'} ${status.mode?.thinkingLevel || '?'}`;
+    return `tab ${status.sessionTabId || status.focusedTabId}, ${status.bridgeMode}, ${status.mode?.model || '?'}, task=${status.mode?.taskMode}`;
   }, 180_000);
 
-  await runTest('set model + High thinking', async () => {
-    const res = await primary.call('set_gemini_model', { model: 'Hydrogen', thinking_level: 'high' }, 160_000);
+  await runTest('set model + Task mode', async () => {
+    const res = await primary.call('set_gemini_model', { model: 'Carbon' }, 160_000);
     assert(!res.isError, res.text.slice(0, 400));
-    assert(/thinking level high/i.test(res.text), `unexpected response: ${res.text.slice(0, 300)}`);
+    assert(/Carbon/i.test(res.text), `unexpected response: ${res.text.slice(0, 300)}`);
+    const status = await primary.call('get_bridge_status', {}, 60_000);
+    assert(!status.isError, status.text.slice(0, 400));
+    const state = parseStatus(status.text);
+    assert(state.mode?.taskMode === true, `Task mode is not selected: ${status.text.slice(0, 400)}`);
     return res.text.slice(0, 120);
   }, 170_000);
 
@@ -194,7 +205,7 @@ async function main() {
   await runTest('refresh recovers the tab', async () => {
     const res = await primary.call('refresh_gemini_chat', {}, 210_000);
     assert(!res.isError, res.text.slice(0, 500));
-    assert(/Refreshed/i.test(res.text), `unexpected refresh response: ${res.text.slice(0, 300)}`);
+    assert(/(?:Refreshed|Fresh Task session ready)/i.test(res.text), `unexpected refresh response: ${res.text.slice(0, 300)}`);
     return res.text.slice(0, 140);
   }, 220_000);
 
