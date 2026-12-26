@@ -30,9 +30,15 @@ if (!$chrome) {
 }
 $profile = Join-Path $agentDir browser-data
 $extension = Join-Path $agentDir extension
+$account = ($env:GEMINI_BRIDGE_ACCOUNT ?? '').Trim()
+$loginUrl = if ($account) {
+    'https://gemini.google.com/app?authuser=' + [uri]::EscapeDataString($account)
+} else {
+    'https://gemini.google.com/app'
+}
 $argsLogin = @(('--user-data-dir="' + $profile + '"'), ('--load-extension="' + $extension + '"'),
     ('--disable-extensions-except="' + $extension + '"'), '--no-first-run', '--no-default-browser-check',
-    '--new-window', 'https://gemini.google.com/app')
+    '--new-window', $loginUrl)
 'login' | Set-Content (Join-Path $agentDir interactive-login)
 $process = Start-Process -WindowStyle Normal -FilePath $chrome -ArgumentList $argsLogin -PassThru
 $process.Id | Set-Content $pidFile

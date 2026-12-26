@@ -8,8 +8,10 @@
 const agentInstance = globalThis.GEMINI_AGENT;
 const BRIDGE_URL = agentInstance?.url || 'ws://127.0.0.1:8085';
 const EXTENSION_VERSION = chrome.runtime.getManifest().version;
-const TARGET_ACCOUNT = 'emrankourakis201@gmail.com';
-const CHAT_URL = agentInstance ? 'https://gemini.google.com/app' : 'https://gemini.google.com/app?authuser=' + encodeURIComponent(TARGET_ACCOUNT);
+const TARGET_ACCOUNT = agentInstance?.account || null;
+const CHAT_URL = TARGET_ACCOUNT
+  ? 'https://gemini.google.com/app?authuser=' + encodeURIComponent(TARGET_ACCOUNT)
+  : 'https://gemini.google.com/app';
 const SESSION_IDLE_MS = 30 * 60 * 1000;
 const MAX_TABS = 3;
 const PROMPT_HEARTBEAT_MS = 15_000;
@@ -264,15 +266,20 @@ async function waitForTabReady(tabId, timeoutMs = 60_000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
-    if (tab?.status === 'complete') {
+    if (tab?.status === 'complete' && tab.url?.startsWith('https://gemini.google.com/')) {
       const ping = await ensureContentScript(tabId);
       if (ping) {
         const ready = await withTimeout(
-          chrome.tabs.sendMessage(tabId, { action: 'waitForGeminiReady', timeoutMs: 12_000 }),
+          chrome.tabs.sendMessage(tabId, { action: 'waitForGeminiReady', timeoutMs: 12_000,
+            expected: agentInstance ? TARGET_ACCOUNT : undefined }),
           14_000, 'Gemini ready check'
         ).catch(() => null);
         if (ready?.ok) return true;
-        if (agentInstance && ['login_required','service_unavailable'].includes(ready?.code))
+        if (agentInstance && ready?.code === 'login_required') {
+          await ensureDispatchAccount(tabId);
+          return true;
+        }
+        if (agentInstance && ready?.code === 'service_unavailable')
           throw Object.assign(Error(ready.text),{code:ready.code});
       }
     }
@@ -311,6 +318,22 @@ async function waitForChatReady(tabId, timeoutMs = 20_000) {
     timeoutMs + 2000, 'Gemini render'
   ).catch(() => null);
   return !!ready?.ok;
+}
+
+async function ensureTaskOnly(tabId, timeoutMs = 10_000) {
+  const ready = await withTimeout(
+    sendToGeminiTab(tabId, {
+      action: 'waitForGeminiReady',
+      timeoutMs: Math.max(2000, timeoutMs - 2000),
+      expected: agentInstance ? TARGET_ACCOUNT : undefined,
+    }),
+    timeoutMs,
+    'Gemini Task mode',
+  ).catch(() => null);
+  if (!ready?.ok || ready.taskMode !== true) {
+    throw new Error(ready?.text || 'Gemini Task mode is unavailable. Nothing sent.');
+  }
+  return ready;
 }
 
 // ── Session → tab mapping ──────────────────────────────────────
@@ -376,7 +399,8 @@ async function prepareComposer(tabId) {
   // zero user turns.
   const fresh = atApp && tabLooksReady(mode) && state?.ok === true && state.users === 0;
   if (fresh) {
-    return { ok: true, navigated: false, text: 'Fresh composer ready.' };
+    await ensureTaskOnly(tabId);
+    return { ok: true, navigated: false, text: 'Fresh Task composer ready.', taskMode: true };
   }
 
   // A real navigation/reload is slower than clicking New chat but does not
@@ -402,7 +426,7 @@ async function prepareComposer(tabId) {
       throw new Error('Gemini composer did not render a new chat after reload.');
     }
   }
-  return { ok: true, navigated: true, text: 'Started a new Gemini chat for this session.' };
+  return { ok: true, navigated: true, text: 'Started a new Gemini Task session.', taskMode: true };
 }
 
 async function claimTab(tabId, sessionId) {
@@ -598,14 +622,36 @@ function sendPromptMessage(tabId, data) {
   });
 }
 
+async function ensureDispatchAccount(tabId) {
+  const check = {action:'checkAccount', expected:TARGET_ACCOUNT};
+  let account = await withTimeout(sendToGeminiTab(tabId, {...check, trySignIn:!!agentInstance}),
+    5000, 'Gemini account check');
+  if (account?.ok) return;
+  if (account?.signInStarted) {
+    // A cached Google session may redirect straight back. Never click on the Google account page.
+    const until = Date.now() + 20_000;
+    while (Date.now() < until) {
+      await sleep(500);
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.status !== 'complete' || !tab.url?.startsWith('https://gemini.google.com/')) continue;
+      account = await withTimeout(chrome.tabs.sendMessage(tabId, check), 2000, 'Sign-in return').catch(() => null);
+      if (account?.ok) {
+        if (await waitForChatReady(tabId)) return;
+        throw Error('Gemini composer did not render after sign-in.');
+      }
+      if (account && account.reason !== 'account_missing') break;
+    }
+  }
+  throw Object.assign(Error('Target Google account check: ' + (account?.reason || 'page_unavailable') +
+    '. Sign in with windows-agent.mjs login.'), {code:'login_required'});
+}
+
 async function askOnTab(tabId, data) {
   try {
     return await runOnTab(tabId, async () => {
       // Gemini ignores Send in a hidden/background tab.
       await withTimeout(chrome.tabs.update(tabId, { active: true }), 5_000, 'Activate Gemini tab').catch(() => {});
-      const account = await withTimeout(sendToGeminiTab(tabId, { action: 'checkAccount', expected: TARGET_ACCOUNT }),
-        5_000, 'Gemini account check');
-      if (!account?.ok) throw Object.assign(Error('Target Google account check: ' + (account?.reason || 'page_unavailable')), {code:'login_required'});
+      await ensureDispatchAccount(tabId);
       if (data.bindingId) await chrome.storage.local.set({['dispatch:' + data.bindingId]: {
         requestId:data.requestId,tabId,instance:agentInstance?.instance,savedAt:Date.now()
       }});
@@ -660,7 +706,8 @@ async function readSavedTurn({ bindingId, originalRequestId, sessionId }) {
     ? await chrome.tabs.get(previous.tabId).catch(() => null) : null;
   tab ||= tabs.find(t => t.id === previous?.tabId && matches(t)) || tabs.find(t => matches(t) && (!agentInstance || ownedTabs.has(t.id)));
   if (!tab) {
-    const url = 'https://gemini.google.com/app/' + conversationId + '?authuser=' + encodeURIComponent(TARGET_ACCOUNT);
+    const url = 'https://gemini.google.com/app/' + conversationId
+      + (TARGET_ACCOUNT ? '?authuser=' + encodeURIComponent(TARGET_ACCOUNT) : '');
     tab = await chrome.tabs.create({ url, active: false });
     ownedTabs.add(tab.id);
   }

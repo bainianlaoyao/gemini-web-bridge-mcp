@@ -1,6 +1,7 @@
 node_modules/
 npm-debug.log*
 *.log
+NUL
 .env
 .env.*
 gemini-cookies.json

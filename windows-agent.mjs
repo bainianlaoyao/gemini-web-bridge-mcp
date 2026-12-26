@@ -12,6 +12,7 @@ const extension = path.join(home, 'extension');
 const profile = path.join(home, 'browser-data');
 const pidFile = path.join(home, 'browser.pid');
 const loginFlag = path.join(home, 'interactive-login');
+const targetAccount = (process.env.GEMINI_BRIDGE_ACCOUNT || '').trim().toLowerCase();
 const port = 18085;
 const url = 'ws://127.0.0.1:' + port;
 export const env = {GEMINI_BRIDGE_PORT: String(port), GEMINI_AGENT_PAIR_FILE: pairFile,
@@ -20,9 +21,14 @@ export const env = {GEMINI_BRIDGE_PORT: String(port), GEMINI_AGENT_PAIR_FILE: pa
 export function install() {
   fs.mkdirSync(home, {recursive:true});
   if (!fs.existsSync(pairFile)) fs.writeFileSync(pairFile, JSON.stringify({
-    instance: crypto.randomUUID(), key: crypto.randomBytes(32).toString('hex'), protocol: 1, url
+    instance: crypto.randomUUID(), key: crypto.randomBytes(32).toString('hex'), protocol: 1, url,
+    ...(targetAccount ? {account: targetAccount} : {}),
   }), {flag:'wx'});
-  const pair = JSON.parse(fs.readFileSync(pairFile));
+  let pair = JSON.parse(fs.readFileSync(pairFile));
+  if (targetAccount && pair.account !== targetAccount) {
+    pair = {...pair, account: targetAccount};
+    fs.writeFileSync(pairFile, JSON.stringify(pair));
+  }
   const extensionSource=path.join(source,'chrome-extension');
   const digest=crypto.createHash('sha256');
   for(const name of fs.readdirSync(extensionSource).sort()) digest.update(fs.readFileSync(path.join(extensionSource,name)));
@@ -90,7 +96,9 @@ export async function ensure(login=false) {
     const args = ['--user-data-dir='+profile,'--disable-extensions-except='+extension,'--load-extension='+extension,
       '--no-first-run','--no-default-browser-check','--disable-session-crashed-bubble'];
     if (!login) args.push('--window-size=1440,1000','--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows');
-    if (login) args.push('--new-window','https://gemini.google.com/app');
+    if (login) args.push('--new-window', targetAccount
+      ? `https://gemini.google.com/app?authuser=${encodeURIComponent(targetAccount)}`
+      : 'https://gemini.google.com/app');
     else args.push('--headless=new','about:blank');
     if (login) fs.writeFileSync(loginFlag,'login');
     fs.writeFileSync(pidFile,String(start(executable,args,{},login)));

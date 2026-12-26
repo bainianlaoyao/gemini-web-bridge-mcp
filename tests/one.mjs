@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs one MCP tool sequence for debugging:
-//   node tests/one.mjs --new-chat --file /path --prompt "..." [--model Hydrogen] [--thinking high]
+//   node tests/one.mjs --new-chat --file /path --prompt "..." [--model Carbon]
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,7 +82,6 @@ const file = opt('--file');
 const a = { prompt };
 if (file) a.files = [file];
 if (opt('--model')) a.model = opt('--model');
-if (opt('--thinking')) a.thinking_level = opt('--thinking');
 const t = Date.now();
 const r = await c.call('ask_gemini_web', a, 300_000);
 console.log(`ASK (${((Date.now() - t) / 1000).toFixed(1)}s) ${r.isError ? 'ERROR' : 'OK'}: ${r.text.replace(/\s+/g, ' ').slice(0, 800)}`);

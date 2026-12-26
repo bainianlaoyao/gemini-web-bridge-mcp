@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node server.js",
+    "test:unit": "node --test tests/model-selector.mjs tests/account-check.mjs tests/prompt-recovery.mjs tests/owner-restart.mjs",
     "test": "node tests/smoke.mjs",
     "test:smoke": "node tests/smoke.mjs",
     "test:e2e": "node tests/e2e.mjs",

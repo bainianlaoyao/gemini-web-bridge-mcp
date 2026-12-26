@@ -1,0 +1,286 @@
+GEMINI WEB BRIDGE MCP
+AGENT-FIRST INSTALLATION GUIDE
+
+Purpose
+-------
+
+This file is the complete installation and verification contract for an agent.
+It is intentionally plain text so it can be read by a coding agent, a terminal
+agent, or a human without a special installer.
+
+The installation uses the repository, npm, the browser UI, and the MCP client
+configuration. Do not run an installer script unless a deployment specifically
+requires one. Do not copy credentials into commands, logs, or this file.
+
+The browser extension is required because Gemini Web keeps the signed-in
+session inside the browser. The extension must be loaded in the same browser
+profile that contains the Gemini session.
+
+
+Agent safety contract
+---------------------
+
+1. Work only in the repository directory supplied by the operator.
+2. Keep the bridge bound to 127.0.0.1 unless the operator has explicitly
+   configured a protected tunnel or relay.
+3. Do not read, export, or print browser cookies, access tokens, refresh tokens,
+   OAuth codes, or prompt contents.
+4. Do not bypass Google sign-in, CAPTCHA, two-factor authentication, or account
+   recovery. When one appears, stop at that browser step and ask the operator to
+   complete it.
+5. Do not enable a remote bind just to make installation easier. Use an SSH
+   tunnel or an authenticated HTTPS relay for remote clients.
+6. Keep the Gemini page in Task mode. Do not send reasoning-effort fields to
+   the bridge. The page keeps its current thinking setting.
+7. Do not claim success until the health check and the exact-response smoke
+   test below both pass.
+
+
+Inputs
+------
+
+Required:
+
+- Repository directory, called REPO_DIR below.
+- A Chromium browser with a Gemini account that the operator is allowed to use.
+- Node.js 20 or newer.
+- The MCP client that will start server.js.
+
+Optional:
+
+- A preferred Gemini model such as Carbon. The model must be selectable in the
+  signed-in Gemini account.
+- A remote client that reaches the browser machine through an operator-managed
+  SSH tunnel or HTTPS relay.
+
+
+1. Inspect the host
+-------------------
+
+The agent should inspect the host before changing anything.
+
+- Confirm that REPO_DIR contains package.json, server.js, and chrome-extension.
+- Confirm Node.js is version 20 or newer.
+- Confirm the selected Chromium browser is installed and running.
+- Check whether another bridge already owns the configured port.
+- Preserve unrelated MCP configuration and browser profiles.
+
+If the repository is not already present, clone it into the operator's chosen
+directory. Do not clone into a temporary directory that will be deleted after
+the MCP client is configured.
+
+
+2. Install the Node dependencies
+-------------------------------
+
+From REPO_DIR, use the lock file when it is present.
+
+    npm ci
+
+For a development checkout without a lock file, use:
+
+    npm install
+
+The agent should report the Node version and the package install result. It
+should not run a global npm install for this bridge.
+
+
+3. Load the browser extension through the browser UI
+----------------------------------------------------
+
+Use a computer or browser-control tool when one is available. The extension
+installation is a browser action, not a shell-script action.
+
+1. Open chrome://extensions in the browser profile that will use Gemini.
+2. Turn on Developer mode.
+3. Select Load unpacked.
+4. Choose REPO_DIR\chrome-extension exactly. Do not choose the repository root.
+5. If an older Gemini Web Bridge entry is already present, reload it after
+   selecting the new directory. Keep only the intended entry when the browser
+   reports duplicate installations.
+6. Read chrome-extension\manifest.json and compare its version with the
+   version shown by the extension page.
+7. Open https://gemini.google.com/app in the same browser profile.
+8. Confirm that the extension service worker is running and that the Gemini
+   tab is visible to the bridge.
+
+The agent may complete these steps through browser automation. If the browser
+control layer cannot operate chrome://extensions, ask the operator to perform
+only the Load unpacked action and then continue the verification. Do not ask the
+operator to paste JavaScript into DevTools or to run a long installation script.
+
+If Google shows a sign-in, CAPTCHA, two-factor prompt, or account-recovery page,
+leave that page open and wait for the operator. Resume the verification after
+the operator finishes the browser step.
+
+
+4. Configure the MCP client
+---------------------------
+
+The MCP client must start the checked-out server.js with an absolute path.
+Use the client-specific configuration format and preserve all existing servers.
+
+Generic stdio shape:
+
+    {
+      "mcpServers": {
+        "gemini-web": {
+          "command": "node",
+          "args": ["REPO_DIR/server.js"]
+        }
+      }
+    }
+
+On Windows, use the absolute path with escaped backslashes or forward slashes.
+On macOS and Linux, use the absolute POSIX path.
+
+Optional environment values:
+
+- GEMINI_BRIDGE_HOST defaults to 127.0.0.1.
+- GEMINI_BRIDGE_PORT defaults to 8085.
+- GEMINI_BRIDGE_ALLOW_REMOTE must remain unset for local use.
+- GEMINI_BRIDGE_LOG may point to a writable local log file. Do not put logs in
+  a shared or public directory.
+- GEMINI_BRIDGE_ACCOUNT is optional for the managed Windows browser. Set it to
+  the permitted Gemini account before `node windows-agent.mjs install` to pin
+  the browser to that account. When it is unset, a single visible signed-in
+  account is accepted and an ambiguous account selection is rejected.
+
+For the managed Windows profile, the operator may use this small lifecycle:
+
+    node windows-agent.mjs install
+    node windows-agent.mjs login
+    [complete Google sign-in in the visible window, then close it]
+    node windows-agent.mjs start
+
+The login command opens the browser for the operator. It does not bypass
+Google sign-in, CAPTCHA, two-factor authentication, or account recovery.
+
+The MCP client may start one server process per session. The bridge owner/proxy
+logic handles multiple local workspaces that share the same port.
+
+
+5. Verify the bridge before using it
+------------------------------------
+
+Start the MCP client or invoke server.js through the MCP client. Do not treat a
+running Node process alone as proof of readiness.
+
+Run these checks through MCP:
+
+1. get_bridge_status
+   Expected fields include extensionConnected=true, protocol=1, one Gemini tab,
+   and busy=false.
+2. set_gemini_model with only the model field when a model change is required.
+   Example: {"model":"Carbon"}.
+3. get_bridge_status again.
+   The result must show Task mode selected and the requested model active.
+4. ask_gemini_web with this harmless prompt:
+
+       Reply with exactly: BRIDGE_INSTALL_OK
+
+   The returned text must be exactly BRIDGE_INSTALL_OK.
+
+Do not send thinking, thinking_level, or reasoning_effort arguments. The bridge
+keeps the current page thinking setting by design.
+
+If a model is unavailable, call the model-listing or status operation exposed by
+the current bridge version and use a selectable model reported by Gemini. Never
+click an upload menu item as a model selector.
+
+
+6. Optional remote relay profile
+-------------------------------
+
+Keep Chrome and the extension on the machine where the Gemini account is
+logged in. A remote MCP client should reach that machine through an operator-
+managed transport.
+
+Accepted deployment patterns include:
+
+- SSH local or reverse forwarding with key-based authentication and a pinned
+  host key.
+- An HTTPS relay on an operator-owned VPS with TLS, OAuth or bearer
+  authentication, rate limits, health checks, and an explicit upstream timeout.
+
+The public relay must forward the MCP path and status codes without rewriting
+the OAuth resource URL. The public URL must be stable for the lifetime of the
+OAuth grant. Use a user-owned domain for a long-lived release. Do not publish a
+private IP, a Tailscale hostname, a temporary tunnel URL, or a token in this
+file.
+
+After configuring a relay, verify all of the following from the remote client:
+
+- OAuth protected-resource metadata returns HTTP 200.
+- The metadata resource exactly matches the public MCP URL.
+- initialize and tools/list succeed.
+- A read-only MCP tool call reaches the local bridge.
+- The relay reports an explicit failure during upstream loss and recovers after
+  the upstream is restored.
+
+
+7. Release acceptance
+---------------------
+
+Before publishing a release, the maintainer should record:
+
+- Repository commit and extension version.
+- Node version and operating system.
+- MCP client used for the check.
+- Browser name and version.
+- get_bridge_status output with tokens and prompt text removed.
+- The exact-response smoke-test result.
+- Whether the check used local loopback or a remote relay.
+- Any manual browser step that required operator input.
+
+Recommended local checks from REPO_DIR:
+
+    npm run test:unit
+    npm test
+    npm run test:e2e
+
+Run the full end-to-end suite only on a dedicated test account and browser
+profile. Never run a test that edits a project or sends an external message
+unless the test fixture explicitly requires it and the operator approved it.
+
+
+8. Uninstall
+------------
+
+1. Remove the MCP server entry from the client configuration.
+2. Stop any bridge process started for that client.
+3. Open chrome://extensions and select Remove for the intended extension.
+4. Remove the checkout only after the operator confirms that no other MCP
+   client or workspace uses it.
+5. Delete local logs and test artifacts that may contain operational metadata.
+
+
+Common recovery
+---------------
+
+Extension disconnected:
+  Open chrome://extensions, reload the extension, reopen Gemini, and retry
+  get_bridge_status. Confirm the loaded directory is REPO_DIR\chrome-extension.
+
+Task mode unavailable:
+  Stop before sending. Reload the Gemini tab, wait for the page to finish
+  loading, and retry the status check. Do not fall back to chat mode.
+
+Port already in use:
+  Inspect the owner process and existing MCP clients. Reuse the owner or choose
+  an explicit port and set GEMINI_BRIDGE_PORT consistently. Do not kill an
+  unknown process.
+
+MCP transport closed:
+  Start a fresh server process through the MCP client, then rerun initialize,
+  tools/list, get_bridge_status, and the exact-response smoke test. Record the
+  old client session as stale instead of declaring the bridge broken.
+
+OAuth or relay metadata mismatch:
+  Stop before dispatching a task. Compare the configured public URL, the
+  protected-resource metadata, and the OAuth resource recorded by the client.
+  Re-authorize only after all three values match.
+
+
+End of installation contract
+----------------------------

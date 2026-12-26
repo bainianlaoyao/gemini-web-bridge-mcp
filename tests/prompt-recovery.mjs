@@ -5,7 +5,8 @@ import vm from 'node:vm';
 
 const extension = (file) => readFileSync(new URL(`../chrome-extension/${file}`, import.meta.url), 'utf8');
 
-function fixture({ parallelTabs = false, dedicated = false, records = {}, restoredTabId = 1, openTabs = [{id: 1, url: 'https://gemini.google.com/app/test'}] } = {}) {
+function fixture({ parallelTabs = false, dedicated = false, account = dedicated ? 'bridge-test@example.com' : null,
+  records = {}, restoredTabId = 1, openTabs = [{id: 1, url: 'https://gemini.google.com/app/test'}] } = {}) {
   const local = {
     get: async key => key === null ? { ...records } : Object.fromEntries([].concat(key).map(k => [k,records[k]])),
     set: async entries => Object.assign(records, entries),
@@ -106,9 +107,13 @@ function fixture({ parallelTabs = false, dedicated = false, records = {}, restor
   }));
   const doc = {
     querySelectorAll(selector) {
+      if (selector.startsWith('a[href^="https://accounts.google.com/')) {
+        return page.signIn ? [{...element('登录'), click: page.signIn}] : [];
+      }
       if (selector.startsWith('a[aria-label]')) {
+        if (page.signedOut) return [];
         return [{ ...element(), matches: () => false, getAttribute: name => name === 'aria-label'
-          ? 'Google Account: ' + (page.accountMatches === false ? 'other@gmail.com' : 'emrankourakis201@gmail.com') : null }];
+          ? 'Google Account: ' + (page.accountMatches === false ? 'other@example.com' : 'bridge-test@example.com') : null }];
       }
       if (selector === 'button[aria-pressed]') return modeButtons;
       if (selector.startsWith('button') || selector.includes('button[aria-label]')) return page.generating ? [stop] : [];
@@ -134,13 +139,14 @@ function fixture({ parallelTabs = false, dedicated = false, records = {}, restor
   vm.runInContext(`
     detectGeminiMode = () => ({ model: 'test' });
     findInput = () => editor;
+    getModelButton = () => editor;
     pastePrompt = async (editor, prompt) => { editor.innerText = prompt; page.onCompose(); };
     waitForSendButton = async () => sendButton;
   `, content);
 
   const background = vm.createContext({
     ...common, WebSocket,
-    GEMINI_AGENT: dedicated ? { instance: 'test' } : undefined,
+    GEMINI_AGENT: dedicated ? { instance: 'test', ...(account ? { account } : {}) } : undefined,
     chrome: {
       runtime: runtime((listener) => { fromContent = listener; }),
       tabs: {
@@ -182,6 +188,7 @@ function fixture({ parallelTabs = false, dedicated = false, records = {}, restor
 
   return {
     page, addTurn, element, advance, outgoing, heartbeats,
+    waitForTab: () => vm.runInContext('waitForTabReady(1, 12000)', background),
     ownedTabIds: () => Array.from(vm.runInContext('[...ownedTabs]', background)),
     async recover(bindingId, originalRequestId) {
       await advance(0);
@@ -197,6 +204,54 @@ function fixture({ parallelTabs = false, dedicated = false, records = {}, restor
     },
   };
 }
+
+test('dedicated tab signs in once and sends only after Google returns to Gemini', async () => {
+  const tab = {id:1, status:'complete', url:'https://gemini.google.com/app'};
+  const {page, ask, waitForTab, advance, addTurn, outgoing} = fixture({dedicated:true, openTabs:[tab]});
+  page.prepare = async () => { await waitForTab(); return 1; };
+  page.signedOut = true;
+  let clicks = 0;
+  page.signIn = () => { clicks++; tab.url = 'https://accounts.google.com/ServiceLogin'; };
+  page.onClick = () => addTurn('hello', 'welcome');
+  await ask('login', 'hello');
+  await advance(1500);
+  assert.equal(clicks, 1);
+  assert.equal(page.clicks, 0);
+  tab.url = 'https://gemini.google.com/app';
+  page.signedOut = false;
+  await advance(6000);
+  assert.equal(clicks, 1);
+  assert.equal(page.clicks, 1);
+  assert.equal(outgoing.at(-1).text, 'welcome');
+});
+
+test('a signed-out existing session waits for sign-in once then requests manual login', async () => {
+  const {page, ask, advance, outgoing} = fixture({dedicated:true, openTabs:[
+    {id:1, status:'complete', url:'https://gemini.google.com/app'},
+  ]});
+  page.signedOut = true;
+  let clicks = 0;
+  page.signIn = () => { clicks++; };
+  await ask('manual', 'hello');
+  await advance(21000);
+  assert.equal(clicks, 1);
+  assert.equal(page.clicks, 0);
+  assert.equal(outgoing.at(-1).code, 'login_required');
+});
+
+test('shared browsers and non-target accounts leave sign-in alone', async () => {
+  for (const dedicated of [false, true]) {
+    const {page, ask, outgoing} = fixture({dedicated});
+    page.signedOut = !dedicated;
+    page.accountMatches = false;
+    let clicks = 0;
+    page.signIn = () => { clicks++; };
+    await ask('other', 'hello');
+    assert.equal(clicks, 0);
+    assert.equal(page.clicks, 0);
+    assert.equal(outgoing.at(-1).code, 'login_required');
+  }
+});
 
 test('a stalled tab fails before submission and late readiness never sends the prompt', async () => {
   const {page, ask, advance, outgoing, recover} = fixture({dedicated:true});
@@ -400,13 +455,13 @@ test('a cold browser recovers only the confirmed turn with a new tab id and zero
   const id = 'b3cb4642-7e71-4ae8-a0fa-ff0ec338c549';
   const prompt = 'project="texus" bindingId="' + id + '"';
   const records = {};
-  const before = fixture({ records });
+  const before = fixture({ records, dedicated: true });
   before.page.onClick = () => { before.addTurn(prompt); before.page.generating = true; };
   await before.ask('source', prompt, 's', id);
   await before.advance(4000);
   assert.deepEqual(Object.keys(records['turn:' + id]).sort(), ['requestId', 'savedAt', 'url']);
   const openTabs = [];
-  const after = fixture({ records, openTabs, restoredTabId: 87 });
+  const after = fixture({ records, dedicated: true, openTabs, restoredTabId: 87 });
   const other = after.addTurn('another delegation', 'unrelated answer');
   other.finished = after.element();
   const read = () => after.recover(id, 'source');
@@ -665,7 +720,7 @@ test('relays a recovered response when the bridge WebSocket reconnects', async (
 });
 
 test('account switch after composing blocks the send click', async () => {
-  const { page, ask, advance, outgoing } = fixture();
+  const { page, ask, advance, outgoing } = fixture({ dedicated: true });
   page.onCompose = () => { page.accountMatches = false; };
   await ask('account-switch', 'Hello');
   await advance(3000);

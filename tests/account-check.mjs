@@ -4,7 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../chrome-extension/content.js', import.meta.url), 'utf8');
-const target = 'emrankourakis201@gmail.com';
+const target = 'bridge-test@example.com';
 const other = 'other@example.com';
 
 function control(attributes, visible = true, avatar = false) {
