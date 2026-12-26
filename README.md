@@ -114,7 +114,7 @@ The stability window and timeouts are in `chrome-extension/content.js`.
 ### 1. Clone and install
 
 ```bash
-git clone https://github.com/Zaltapar/gemini-web-bridge-mcp.git
+git clone https://github.com/bainianlaoyao/gemini-web-bridge-mcp.git
 cd gemini-web-bridge-mcp
 npm install
 ```
@@ -252,7 +252,7 @@ sudo apt update
 sudo apt install -y nodejs npm
 # Node 20+ is recommended. If your distro ships an older Node, use nvm or NodeSource.
 
-git clone https://github.com/Zaltapar/gemini-web-bridge-mcp.git /opt/gemini-web-bridge-mcp
+git clone https://github.com/bainianlaoyao/gemini-web-bridge-mcp.git /opt/gemini-web-bridge-mcp
 cd /opt/gemini-web-bridge-mcp
 npm install
 
@@ -296,7 +296,7 @@ sudo apt install -y nodejs npm xvfb x11vnc
 For a newer Node.js, install Node 20+ via nvm or NodeSource. Then:
 
 ```bash
-git clone https://github.com/Zaltapar/gemini-web-bridge-mcp.git /opt/gemini-web-bridge-mcp
+git clone https://github.com/bainianlaoyao/gemini-web-bridge-mcp.git /opt/gemini-web-bridge-mcp
 cd /opt/gemini-web-bridge-mcp
 npm install
 chmod +x linux/*.sh
