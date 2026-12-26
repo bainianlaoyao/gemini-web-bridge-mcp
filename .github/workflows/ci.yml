@@ -22,5 +22,6 @@ jobs:
       - run: node --check tests/smoke.mjs
       - run: node --check tests/seq.mjs
       - run: node --check tests/one.mjs
+      - run: npm run test:unit
       - run: |
           for f in linux/*.sh; do bash -n "$f"; done
